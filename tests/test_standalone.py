@@ -47,13 +47,15 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 assert replay_core.wiki_catalog()
-assert replay_core.vehicle_battle_rating("ef_2000a_aesa", "realistic", "aircraft") == 15.0
-assert replay_core.vehicle_battle_rating("ef_2000a_aesa", "realistic", "tank") == 14.0
-assert server.BR_CEILINGS == {"air": 150, "ground": 140}
+assert [replay_core.mrank_to_br(rank) for rank in (36, 38, 39)] == [13.0, 13.7, 14.0]
+assert replay_core.mrank_to_br(None) is None
+assert server.saved_lineup_br('[{"code":"f_2a_adtw","mrank":39}]', "air") == 14.0
+assert server.saved_lineup_br('[{"code":"f_2a_adtw"}]', "air") is None
+assert server.BR_CEILINGS == {"air": 200, "ground": 200}
 assert server.rating_tick(15.0, "air") == 150
 assert server.rating_tick(14.0, "ground") == 140
-assert server.possible_ticks("air")[-1] == 150
-assert server.possible_ticks("ground")[-1] == 140
+assert server.possible_ticks("air")[-1] == 200
+assert server.possible_ticks("ground")[-1] == 200
 assert server.rate_bucket("air", 140, 150, 130) == "big_underdog"
 assert server.bounded_match_min("air", 14.0, [12.0, 13.3, 14.0]) == 13.3
 assert server.bounded_match_min("air", 14.0, [12.0, 13.0, 14.0]) == 13.0
@@ -66,7 +68,7 @@ assert server.rate_bucket("air", 140, 147, 137, 147) == "small_underdog"
 assert server.rate_bucket("air", 140, 150, 137, 150) == "big_underdog"
 assert replay_core.cookie() is None
 player = {"uid": "1", "name": "test", "team": 1, "squad_id": None,
-          "auto_squad": True, "configured": [replay_core.vehicle("a-20g")]}
+          "auto_squad": True, "configured": [{**replay_core.vehicle("a-20g"), "mrank": 5}]}
 data = {"game_mode": "realistic", "battle_group": "aircraft", "players": [player]}
 replay_core.add_battle_ratings(data)
 assert data["match_br"] == player["squad_br"] == 2.7
@@ -481,10 +483,10 @@ with server.db() as connection:
     connection.executemany(
         "INSERT INTO samples(sid,uid,mode,team,party_key,configured_vehicles) "
         "VALUES('dddddddddddddddd',?,'air',?,?,?)",
-        [("301", 1, "solo:301", '[{"code":"a-20g"}]'),
-         ("302", 2, "solo:302", '[{"code":"a-20g"}]')])
+        [("301", 1, "solo:301", '[{"code":"a-20g","mrank":5}]'),
+         ("302", 2, "solo:302", '[{"code":"a-20g","mrank":5}]')])
 result = server.repair_missing_battle_ratings()
-assert result["repaired"] == 1 and result["unresolved"] >= 1
+assert result["repaired"] == 1
 with server.db() as connection:
     battle = connection.execute("SELECT match_br_min,match_br_max,team1_br_min,"
                                 "team2_br_max FROM battle.matches "
@@ -544,7 +546,7 @@ with server.db() as connection:
     connection.executemany(
         "INSERT INTO samples(sid,uid,mode,team,party_key,configured_vehicles,stats_json) "
         "VALUES('ffffffffffffffff',?,'air',?,?,?,?)",
-        [("401", 1, "solo:401", '[{"code":"a-20g"}]', '{"score":300}'),
+        [("401", 1, "solo:401", '[{"code":"a-20g","mrank":5}]', '{"score":300}'),
          ("402", 2, "solo:402", None, '{"score":0}'),
          ("403", 0, None, None, '{"score":0}')])
 assert server.remove_unjoined_samples() == 3
@@ -568,7 +570,7 @@ with server.db() as connection:
 with patch.object(server, "download_last_part", return_value=Path("0003.wrpl")), \
      patch.object(server, "parse_with_lineup_fallback",
                   return_value={"players": [{**resolved_player, "uid": "4014227",
-                                             "configured": [replay_core.vehicle("a-20g")]}]}):
+                                             "configured": [{**replay_core.vehicle("a-20g"), "mrank": 5}]}]}):
     server.repair_old_missing_lineups()
 with server.db() as connection:
     assert connection.execute("SELECT match_br_max FROM battle.matches WHERE sid=?",
@@ -590,7 +592,7 @@ with server.db() as connection:
 with patch.object(server, "download_last_part", return_value=Path("0003.wrpl")), \
      patch.object(server, "parse_with_lineup_fallback",
                   return_value={"players": [{**resolved_player, "uid": "4014227",
-                                             "configured": [replay_core.vehicle("a-20g")]}]}):
+                                             "configured": [{**replay_core.vehicle("a-20g"), "mrank": 5}]}]}):
     server.repair_old_missing_lineups()
 with server.db() as connection:
     assert tuple(connection.execute(
@@ -668,11 +670,18 @@ with server.db() as connection:
         (new_sid,)).fetchone()
     assert tuple(saved_country) == ("美国", "US", "United States")
     assert connection.execute("SELECT br_ceiling_tick FROM replays WHERE sid=?",
-                              (new_sid,)).fetchone()[0] == 150
+                              (new_sid,)).fetchone()[0] == 200
     exported = list(server.player_csv_rows(connection))
     assert "br_ceiling_tick" in exported[0]
-    assert all(row[exported[0].index("br_ceiling_tick")] == 150
+    assert all(row[exported[0].index("br_ceiling_tick")] == 200
                for row in exported[1:] if row[0] == new_sid)
+    exported_player = next(row for row in exported[1:] if row[0] == new_sid)
+    assert exported_player[exported[0].index("squad_br")] == 2.7
+    assert json.loads(exported_player[exported[0].index(
+        "configured_vehicles_json")])[0]["mrank"] == 5
+    exported_battle = next(row for row in server.battle_csv_rows(connection)
+                           if row[0] == new_sid)
+    assert exported_battle[server.BATTLE_COLUMNS.index("match_br_max")] == 2.7
     connection.execute("INSERT INTO replays(sid,mode,group_name,status,processed_at) "
                        "VALUES('abababababababad','realistic','air','done',0)")
     connection.execute("DELETE FROM settings WHERE key='sid_width_rescan_v1'")

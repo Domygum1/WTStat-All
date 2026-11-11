@@ -35,21 +35,9 @@ if not wt.PARSER.is_file():
     raise RuntimeError("缺少本目录 bin/wtstat_results.exe。")
 
 
-def rating_ceilings() -> dict[str, int]:
-    """Use the current Wiki RB values, including aircraft in ground battles."""
-    vehicles = wt.wiki_catalog().values()
-    air = [row["br_rb"] for row in vehicles
-           if row["category"] == "aviation" and row["br_rb"] is not None]
-    ground = [row["br_ground_rb"] if row["category"] == "aviation" else row["br_rb"]
-              for row in vehicles
-              if row["category"] in ("aviation", "ground", "helicopters")]
-    ground = [value for value in ground if value is not None]
-    if not air or not ground:
-        raise RuntimeError("Wiki 权重表缺少空战或陆战历史权重。")
-    return {"air": round(max(air) * 10), "ground": round(max(ground) * 10)}
-
-
-BR_CEILINGS = rating_ceilings()
+# This is a UI/filter limit, not a source of vehicle ratings. Rank data comes
+# only from each replay's crafts_info[].mrank.
+BR_CEILINGS = {"air": 200, "ground": 200}
 MATCH_INTERVAL_RULE = "bounded-1.0-v1"
 DB = ROOT / "data" / "wtstat_all.sqlite3"
 BATTLE_DB = ROOT / "data" / "battles.sqlite3"
@@ -181,7 +169,7 @@ def init_db() -> None:
             connection.execute("ALTER TABLE replays ADD COLUMN team_br_json TEXT")
         if "br_ceiling_tick" not in replay_columns:
             connection.execute("ALTER TABLE replays ADD COLUMN br_ceiling_tick INTEGER")
-        # Existing BR values came from the previous 14.7 / 13.0 catalog.
+        # Preserve the historical filter ceiling for already saved battles.
         connection.execute("UPDATE replays SET br_ceiling_tick=CASE group_name "
                            "WHEN 'air' THEN 147 WHEN 'ground' THEN 130 END "
                            "WHERE br_ceiling_tick IS NULL AND status='done'")
@@ -454,17 +442,14 @@ def save_battle(connection: sqlite3.Connection, values: tuple, *, only_missing: 
 
 
 def saved_lineup_br(configured_json: str | None, mode: str) -> float | None:
-    """Recalculate one saved human lineup from vehicle codes, not old squad BR."""
+    """Recalculate one saved human lineup from replay mranks."""
     try:
         vehicles = json.loads(configured_json) if configured_json else None
     except (TypeError, ValueError):
         return None
     if not isinstance(vehicles, list) or not vehicles:
         return None
-    group = {"air": "aircraft", "ground": "tank"}.get(mode)
-    if group is None:
-        return None
-    ratings = [wt.vehicle_battle_rating(vehicle.get("code"), "realistic", group)
+    ratings = [wt.mrank_to_br(vehicle.get("mrank"))
                if isinstance(vehicle, dict) else None for vehicle in vehicles]
     if any(rating_tick(br, mode) is None for br in ratings):
         return None
@@ -494,7 +479,8 @@ def repair_missing_battle_ratings() -> dict[str, int]:
         battles = connection.execute(
             "SELECT b.sid,b.mode FROM battle.matches b JOIN replays r ON r.sid=b.sid "
             "WHERE (b.match_br_max IS NULL OR b.match_br_min IS NULL) "
-            "AND r.status='done'").fetchall()
+            "AND r.status='done' AND EXISTS (SELECT 1 FROM samples s "
+            "WHERE s.sid=b.sid AND s.configured_vehicles LIKE '%\"mrank\"%')").fetchall()
         for battle in battles:
             sid, mode = battle["sid"], battle["mode"]
             rows = connection.execute(
@@ -512,7 +498,7 @@ def repair_missing_battle_ratings() -> dict[str, int]:
                     key = (row["team"], row["party_key"])
                     party_brs[key] = max(party_brs.get(key, br), br)
             squad_brs = [party_brs[(row["team"], row["party_key"])]
-                         if row["party_key"] else row["squad_br"] for row in rated_rows]
+                         if row["party_key"] else br for row, br in zip(rated_rows, lineups)]
             squad_by_uid = {row["uid"]: br for row, br in zip(rated_rows, squad_brs)}
             teams: dict[str, dict | None] = {"1": None, "2": None}
             if all(row["team"] in (1, 2) for row in rated_rows) and all(

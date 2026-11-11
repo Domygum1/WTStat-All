@@ -6,6 +6,7 @@ from contextlib import closing
 from pathlib import Path
 
 import mysql_sync
+import replay_core
 
 
 class FakeCursor:
@@ -86,6 +87,41 @@ class MySQLSyncTest(unittest.TestCase):
         with closing(sqlite3.connect(self.main)) as db:
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertNotIn("mysql_sync_outbox", tables)
+
+    def test_mrank_ratings_and_raw_lineup_reach_mysql(self):
+        player = {"uid": "123", "team": 1, "auto_squad": True,
+                  "configured": [replay_core.craft_vehicle(
+                      {"name": "f_2a_adtw", "mrank": 39})]}
+        data = {"game_mode": "realistic", "battle_group": "aircraft",
+                "players": [player]}
+        replay_core.add_battle_ratings(data)
+        self.assertEqual((player["max_br"], player["squad_br"], data["match_br"]),
+                         (14.0, 14.0, 14.0))
+        with closing(sqlite3.connect(self.main)) as db:
+            db.execute("UPDATE replays SET match_br=? WHERE sid='abc'", (data["match_br"],))
+            db.execute("UPDATE samples SET squad_br=?,match_br=?,configured_vehicles=? "
+                       "WHERE sid='abc' AND uid='123'",
+                       (player["squad_br"], data["match_br"],
+                        json.dumps(player["configured"])))
+            db.commit()
+        with closing(sqlite3.connect(self.battle)) as db:
+            db.execute("UPDATE matches SET match_br_max=? WHERE sid='abc'",
+                       (data["match_br"],))
+            db.commit()
+        mysql_sync.install_outbox(self.main, self.battle, self.config)
+        remote = FakeRemote()
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote), 1)
+        inserts = {name: rows for sql, rows in remote.statements
+                   for name in ("samples", "matches", "replays")
+                   if sql.startswith(f"INSERT INTO `{name}`")}
+        sample = inserts["samples"][0]
+        self.assertEqual(sample[mysql_sync.SAMPLE_COLUMNS.index("squad_br")], "14.0")
+        self.assertEqual(json.loads(sample[mysql_sync.SAMPLE_COLUMNS.index(
+            "configured_vehicles")])[0]["mrank"], 39)
+        self.assertEqual(inserts["matches"][0][mysql_sync.MATCH_COLUMNS.index(
+            "match_br_max")], "14.0")
+        self.assertEqual(inserts["replays"][0][mysql_sync.REPLAY_COLUMNS.index(
+            "match_br")], "14.0")
 
     def test_backfill_changes_and_acknowledgement(self):
         mysql_sync.install_outbox(self.main, self.battle, self.config)

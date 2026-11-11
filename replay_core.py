@@ -195,7 +195,7 @@ def parse_replay(sid: str, files: list[Path], *, include_log=False, persist=Fals
         for key in sorted(crafts, key=lambda value: int(value[5:]) if re.fullmatch(r"array\d+", value) else 9999):
             craft = crafts[key]
             if isinstance(craft, dict) and craft.get("name"):
-                configured.append(vehicle(craft["name"]))
+                configured.append(craft_vehicle(craft))
         players.append({
             "uid": uid, "name": item.get("name"), "team": item.get("team"),
             "squad_id": item.get("squadId"), "auto_squad": item.get("autoSquad"),
@@ -218,19 +218,17 @@ def parse_replay(sid: str, files: list[Path], *, include_log=False, persist=Fals
     }
 
 
-def vehicle_battle_rating(code: str, mode: str, group: str) -> float | None:
-    if mode not in {"arcade", "realistic", "simulation"}:
+def mrank_to_br(mrank: object) -> float | None:
+    """Convert one replay matchmaking rank to the displayed battle rating."""
+    if isinstance(mrank, bool) or not isinstance(mrank, int) or mrank < 0:
         return None
-    if group not in {"aircraft", "aviation", "air", "tank", "ground", "ground_vehicles",
-                     "ship", "ships", "fleet", "naval", "boat"}:
-        return None
-    item = wiki_catalog().get(str(code).casefold())
-    if not item:
-        return None
-    column = {"arcade": "br_ab", "realistic": "br_rb", "simulation": "br_sb"}[mode]
-    if item["category"] == "aviation" and group in {"tank", "ground", "ground_vehicles"}:
-        column = {"realistic": "br_ground_rb", "simulation": "br_ground_sb"}.get(mode, column)
-    return item[column]
+    return (10 + 10 * (mrank // 3) + (0, 3, 7)[mrank % 3]) / 10
+
+
+def craft_vehicle(craft: dict) -> dict:
+    item = vehicle(craft["name"])
+    item["mrank"] = craft.get("mrank")
+    return item
 
 
 VEHICLE_CATEGORY_ORDER = {"ground": 0, "aviation": 1, "helicopters": 2,
@@ -262,10 +260,10 @@ def add_battle_ratings(data: dict) -> dict:
         configured.sort(key=lambda item: (
             VEHICLE_CATEGORY_ORDER.get(
                 (wiki_catalog().get(str(item.get("code") or "").casefold()) or {}).get("category"), 4),
-            vehicle_battle_rating(item.get("code"), mode, group) is None,
-            -(vehicle_battle_rating(item.get("code"), mode, group) or 0),
+            mrank_to_br(item.get("mrank")) is None,
+            -(mrank_to_br(item.get("mrank")) or 0),
         ))
-        ratings = [vehicle_battle_rating(item.get("code"), mode, group) for item in configured]
+        ratings = [mrank_to_br(item.get("mrank")) for item in configured]
         player["max_br"] = max(ratings) if ratings and all(value is not None for value in ratings) else None
     participants = [player for player in players if has_participation_evidence(player)]
     ratings = [player.get("max_br") for player in participants]
