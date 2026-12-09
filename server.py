@@ -52,8 +52,8 @@ PAGE_SIZE = 30
 PENDING_RETRY_BATCH = 3
 LINEUP_REPAIR_BATCH = 2
 MAINTENANCE_INTERVAL_SECONDS = 60
-FORBIDDEN_COOLDOWN_SECONDS = 300
-FORBIDDEN_LIST_RETRY_SECONDS = 30
+RATE_LIMIT_COOLDOWN_SECONDS = 300
+RATE_LIMIT_LIST_RETRY_SECONDS = 30
 PRODUCTION_VERSION_URL = "https://yupmaster.gaijinent.com/yuitem/get_version.php"
 PRODUCTION_VERSION_TTL = 120
 PRODUCTION_RELEASES_SETTING = "production_releases_v1"
@@ -76,7 +76,9 @@ stop_event = threading.Event()
 active_sids: set[str] = set()
 worker_thread: threading.Thread | None = None
 next_maintenance_at = 0.0
-forbidden_cooldown_until = 0.0
+rate_limit_cooldown_until = 0.0
+rate_limit_pause_until = 0.0
+rate_limit_http_status: int | None = None
 production_releases_cache: tuple[frozenset[str], tuple[int, ...]] | None = None
 production_releases_valid_until = 0.0
 runtime = {"running": False, "stopping": False, "page": 1,
@@ -105,25 +107,43 @@ def database_is_locked(error: sqlite3.OperationalError) -> bool:
     return "locked" in str(error).lower() or "busy" in str(error).lower()
 
 
-def stop_for_rate_limit() -> None:
-    """Keep the fatal reason visible while in-flight downloads finish."""
-    with guard:
-        stop_event.set()
-        runtime["stop_reason"] = "rate_limit"
-        runtime["last_error"] = ("Gaijin 返回 429（请求过于频繁），采集已停止；"
-                                 "请稍后重试，必要时调低“同时下载”。")
+class ScanStopped(Exception):
+    """Manual stop interrupted an official request waiting to retry."""
 
 
-def slow_downloads_after_403() -> None:
-    global forbidden_cooldown_until
+def slow_downloads(error: HTTPException) -> None:
+    global rate_limit_cooldown_until, rate_limit_pause_until, rate_limit_http_status
+    retry_after = wt.retry_after_seconds((error.headers or {}).get("Retry-After")) or 0
     with guard:
-        forbidden_cooldown_until = time.monotonic() + FORBIDDEN_COOLDOWN_SECONDS
+        now = time.monotonic()
+        if retry_after:
+            rate_limit_pause_until = max(rate_limit_pause_until, now + retry_after)
+        rate_limit_cooldown_until = max(rate_limit_pause_until, now + RATE_LIMIT_COOLDOWN_SECONDS)
+        rate_limit_http_status = error.status_code
 
 
 def download_limits(configured: int) -> tuple[int, int]:
     with guard:
-        remaining = max(0, math.ceil(forbidden_cooldown_until - time.monotonic()))
+        remaining = max(0, math.ceil(rate_limit_cooldown_until - time.monotonic()))
     return (max(1, configured // 2) if remaining else configured), remaining
+
+
+def wait_for_official_requests() -> None:
+    while not stop_event.is_set():
+        with guard:
+            remaining = rate_limit_pause_until - time.monotonic()
+        if remaining <= 0:
+            return
+        stop_event.wait(min(remaining, 60))
+    raise ScanStopped
+
+
+def raise_for_rate_limit(response: requests.Response, source: str) -> None:
+    status = response.status_code
+    if wt.is_rate_limited(status, response.headers):
+        retry_after = response.headers.get("Retry-After")
+        raise HTTPException(status, f"{source} HTTP {status}",
+                            headers={"Retry-After": retry_after} if retry_after else None)
 
 
 def setting(key: str, default: int) -> int:
@@ -245,7 +265,8 @@ def init_db() -> None:
             connection.execute("INSERT INTO settings VALUES('keep_files_default_100','1')")
         connection.execute(
             "UPDATE replays SET status='pending' WHERE status='error' AND ("
-            "error IN ('结算段 HTTP 403', '结算段 HTTP 404', '结算段未包含玩家数据') OR "
+            "error IN ('结算段 HTTP 403', '结算段 HTTP 404', '结算段 HTTP 420', "
+            "'结算段 HTTP 423', '结算段 HTTP 429', '结算段 HTTP 509', '结算段未包含玩家数据') OR "
             "error LIKE 'ReadTimeout:%' OR error LIKE 'ConnectTimeout:%' OR "
             "error LIKE 'ConnectionError:%' OR error LIKE 'ChunkedEncodingError:%' OR "
             "error LIKE '请求超时或网络错误：%')")
@@ -712,9 +733,11 @@ def production_releases() -> tuple[frozenset[str], tuple[int, ...]]:
     global production_releases_cache, production_releases_valid_until
     if production_releases_cache is not None and time.monotonic() < production_releases_valid_until:
         return production_releases_cache
+    wait_for_official_requests()
     try:
         with requests.get(PRODUCTION_VERSION_URL, params={"proj": "warthunder", "tag": ""},
                           headers={"User-Agent": wt.UA}, timeout=(4, 6), allow_redirects=False) as response:
+            raise_for_rate_limit(response, "Gaijin 启动器")
             published = game_version(response.text) if response.status_code == 200 else None
     except requests.RequestException:
         published = None
@@ -752,8 +775,9 @@ def fetch_page(page: int) -> dict:
                "timeRangeTo": "", "limit": PAGE_SIZE, "page": page}
     for attempt in range(2):
         response = wt.request("https://warthunder.com/en/api/replay", auth=True,
-                              method="POST", payload=payload)
+                              method="POST", payload=payload, before_attempt=wait_for_official_requests)
         try:
+            raise_for_rate_limit(response, "官网对局列表")
             if response.status_code == 401:
                 login_error = ("identity_sid 登录状态可能已失效（官网返回 "
                                f"HTTP {response.status_code}）；请重新登录官网并更新 config.local.json。")
@@ -781,31 +805,36 @@ def fetch_page(page: int) -> dict:
 
 
 def fetch_scan_page(page: int) -> dict | None:
-    """Keep the scan on a forbidden listing page until a paced retry succeeds."""
-    delay = FORBIDDEN_LIST_RETRY_SECONDS
+    """Keep the scan on the current page until a rate-limited request succeeds."""
+    delay = RATE_LIMIT_LIST_RETRY_SECONDS
     tried_login_refresh = False
     while not stop_event.is_set():
+        listing_received = False
         try:
             listing = fetch_page(page)
-        except HTTPException as error:
-            if error.status_code != 403:
-                raise
-        else:
+            listing_received = True
             return {**listing, "production_items": production_items(listing["items"])}
-        slow_downloads_after_403()
-        with guard:
-            runtime["phase"] = f"官网列表返回 403，{delay} 秒后重试第 {page} 页"
+        except HTTPException as error:
+            status = error.status_code
+            if not wt.is_rate_limited(status, error.headers):
+                raise
+            refresh_login = status == 403 and not listing_received
+            slow_downloads(error)
+            with guard:
+                remaining = max(delay, math.ceil(rate_limit_pause_until - time.monotonic()))
+                runtime["phase"] = f"官网返回 HTTP {status}，{remaining} 秒后重试第 {page} 页"
         if stop_event.wait(delay):
             break
-        if not tried_login_refresh and gaijin_login.configured():
+        if refresh_login and not tried_login_refresh and gaijin_login.configured():
             tried_login_refresh = True
             try:
+                wait_for_official_requests()
                 wt.refresh_site_login(force=True)
             except HTTPException as error:
                 if error.status_code != 401:
                     raise
                 # A 403 can be temporary even when refreshing the cookie fails.
-        delay = min(delay * 2, FORBIDDEN_COOLDOWN_SECONDS)
+        delay = min(delay * 2, RATE_LIMIT_COOLDOWN_SECONDS)
     return None
 
 
@@ -818,9 +847,11 @@ def download_last_part(sid: str, part: int) -> Path:
     if path.exists() and path.stat().st_size > 1234:
         path.touch()
         return path
-    response = wt.request(f"{wt.FILES}/{sid.zfill(16)}/{part:04d}.wrpl", stream=True)
+    response = wt.request(f"{wt.FILES}/{sid.zfill(16)}/{part:04d}.wrpl", stream=True,
+                          before_attempt=wait_for_official_requests)
     try:
-        if response.status_code in (403, 404, 429):
+        raise_for_rate_limit(response, "结算段")
+        if response.status_code == 404:
             raise HTTPException(response.status_code, f"结算段 HTTP {response.status_code}")
         if response.status_code != 200:
             raise HTTPException(502, f"结算段 HTTP {response.status_code}")
@@ -862,7 +893,7 @@ def parse_with_lineup_fallback(sid: str, last_part: int, final_path: Path) -> di
             data = wt.parse_replay(sid, [early_path, final_path],
                                    include_log=False, persist=False)
         except HTTPException as error:
-            if error.status_code in (403, 429):
+            if wt.is_rate_limited(error.status_code, error.headers):
                 raise
             incomplete = True
     if missing_active_lineups(data.get("players") or []):
@@ -874,7 +905,7 @@ def parse_with_lineup_fallback(sid: str, last_part: int, final_path: Path) -> di
             try:
                 parts.append(download_last_part(sid, part))
             except HTTPException as error:
-                if error.status_code in (403, 429):
+                if wt.is_rate_limited(error.status_code, error.headers):
                     raise
                 incomplete = True
                 # A missing intermediate segment does not hide later snapshots.
@@ -893,14 +924,15 @@ def latest_published_part(sid: str, first: int) -> int | None:
     def exists(part: int) -> bool:
         nonlocal probes
         probes += 1
-        response = wt.request(f"{wt.FILES}/{sid.zfill(16)}/{part:04d}.wrpl", stream=True)
+        response = wt.request(f"{wt.FILES}/{sid.zfill(16)}/{part:04d}.wrpl", stream=True,
+                              before_attempt=wait_for_official_requests)
         try:
+            raise_for_rate_limit(response, "结算段")
             if response.status_code == 200:
                 return True
             if response.status_code == 404:
                 return False
-            raise HTTPException(response.status_code if response.status_code in (403, 429) else 502,
-                                f"结算段 HTTP {response.status_code}")
+            raise HTTPException(502, f"结算段 HTTP {response.status_code}")
         finally:
             response.close()
 
@@ -946,7 +978,8 @@ def prune_files() -> None:
                 pass
 
 
-def record_error(sid: str, item: dict, error: str, *, pending: bool = False) -> None:
+def record_error(sid: str, item: dict, error: str, *, pending: bool = False,
+                 notice: bool = False) -> None:
     new_status = "pending" if pending else "error"
     with db_write_guard, db() as connection:
         existing = connection.execute("SELECT status FROM replays WHERE sid=?", (sid,)).fetchone()
@@ -969,7 +1002,7 @@ def record_error(sid: str, item: dict, error: str, *, pending: bool = False) -> 
             runtime["pending"] += 1
         elif new_status == "error" and old_status == "pending":
             runtime["pending"] = max(0, runtime["pending"] - 1)
-        if pending and (error == "结算段 HTTP 403" or error.startswith(NETWORK_RETRY_PREFIX)):
+        if pending and (notice or error.startswith(NETWORK_RETRY_PREFIX)):
             runtime["last_notice"] = f"{sid}: {error}"
         elif not pending and not stop_event.is_set():
             runtime["last_error"] = f"{sid}: {error}"
@@ -1153,12 +1186,12 @@ def process_replay(item: dict) -> None:
             if not stop_event.is_set():
                 runtime["last_error"] = None
                 runtime["last_notice"] = None
+    except ScanStopped:
+        return
     except HTTPException as error:
-        if error.status_code == 429:
-            stop_for_rate_limit()
-        elif error.status_code == 403:
-            slow_downloads_after_403()
-            record_error(sid, item, str(error.detail), pending=True)
+        if wt.is_rate_limited(error.status_code, error.headers):
+            slow_downloads(error)
+            record_error(sid, item, str(error.detail), pending=True, notice=True)
         elif error.status_code == 404:
             record_error(sid, item, "结算段暂不可用 (HTTP 404)，稍后重试", pending=True)
         elif error.detail == NO_PLAYERS:
@@ -1203,7 +1236,7 @@ def process_page(items: list[dict]) -> None:
         fill_slots()
         while futures:
             _, remaining = download_limits(concurrency)
-            timeout = remaining if remaining and len(futures) < concurrency else None
+            timeout = min(remaining, RATE_LIMIT_COOLDOWN_SECONDS) if remaining and len(futures) < concurrency else None
             finished, _ = wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
             locked_items = []
             for future in finished:
@@ -1317,18 +1350,18 @@ def repair_old_missing_lineups() -> None:
                     "(sid,checked_at,retryable) VALUES(?,?,0)",
                     (sid, time.time()))
             changed = True
+        except ScanStopped:
+            break
         except HTTPException as error:
-            if error.status_code == 429:
-                stop_for_rate_limit()
-                break
-            if error.status_code == 403:
-                slow_downloads_after_403()
+            limited = wt.is_rate_limited(error.status_code, error.headers)
+            if limited:
+                slow_downloads(error)
             with db() as connection:
                 connection.execute(
                     "INSERT OR REPLACE INTO lineup_repair_attempts "
                     "(sid,checked_at,retryable) VALUES(?,?,1)",
                     (sid, time.time()))
-            if error.status_code == 403:
+            if limited:
                 break
         except requests.RequestException:
             with db() as connection:
@@ -1354,6 +1387,8 @@ def scan_loop() -> None:
                 with guard:
                     runtime["phase"] = "扫描意外结束，5 秒后继续"
                 stop_event.wait(5)
+            except ScanStopped:
+                break
             except HTTPException as error:
                 if error.status_code not in (408, 500, 502, 503, 504):
                     raise
@@ -1468,8 +1503,13 @@ def status_data() -> dict:
     snapshot["interval_rule"] = MATCH_INTERVAL_RULE
     snapshot["br_ceilings"] = {mode: tick / 10 for mode, tick in BR_CEILINGS.items()}
     snapshot["concurrency"] = setting("concurrency", 2)
-    snapshot["effective_concurrency"], snapshot["forbidden_cooldown_seconds"] = download_limits(
-        snapshot["concurrency"])
+    with guard:
+        effective, cooldown = download_limits(snapshot["concurrency"])
+        snapshot["effective_concurrency"] = effective
+        snapshot["rate_limit_cooldown_seconds"] = cooldown
+        snapshot["forbidden_cooldown_seconds"] = cooldown
+        snapshot["rate_limit_http_status"] = rate_limit_http_status if cooldown else None
+        snapshot["rate_limit_pause_seconds"] = max(0, math.ceil(rate_limit_pause_until - time.monotonic()))
     snapshot["keep_files"] = setting("keep_files", 100)
     snapshot["capture_mode"] = capture_mode_setting()
     snapshot["saved_files"] = sum(1 for _ in CACHE.glob("*/*.wrpl"))

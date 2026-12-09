@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -29,6 +30,7 @@ MAX_REPLAY_PARTS = 256
 UA = "WTStat-All/1.0 (local replay sampler)"
 LOCK = threading.Lock()
 LAST_REQUEST = 0.0
+RATE_LIMIT_CODES = frozenset({403, 420, 423, 429, 509})
 
 COUNTRIES = {"usa": "美国", "germany": "德国", "ussr": "苏联", "britain": "英国",
              "japan": "日本", "italy": "意大利", "france": "法国", "sweden": "瑞典",
@@ -71,18 +73,43 @@ def refresh_site_login(*, force: bool = False) -> str:
         raise HTTPException(401, str(error)) from error
 
 
-def request(url, *, auth=False, stream=False, method="GET", payload=None, headers=None):
+def retry_after_seconds(value: str | None) -> float | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdigit():
+            return float(value) if len(value) <= 15 else None
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        return max(0.0, (deadline - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, OverflowError):
+        return None
+
+
+def is_rate_limited(status: int, headers=None) -> bool:
+    return status in RATE_LIMIT_CODES or (
+        status >= 400 and status not in (401, 404) and headers is not None
+        and retry_after_seconds(headers.get("Retry-After")) is not None
+    )
+
+
+def request(url, *, auth=False, stream=False, method="GET", payload=None, headers=None,
+            before_attempt=None):
     global LAST_REQUEST
     site_cookie = cookie() if auth else None
     if auth and not site_cookie:
         site_cookie = refresh_site_login()
     jar = {"identity_sid": site_cookie} if site_cookie else None
-    with LOCK:
-        delay = 0.5 - (time.monotonic() - LAST_REQUEST)
-        if delay > 0:
-            time.sleep(delay)
-        LAST_REQUEST = time.monotonic()
     for attempt in range(3):
+        with LOCK:
+            delay = 0.5 - (time.monotonic() - LAST_REQUEST)
+            if delay > 0:
+                time.sleep(delay)
+            if before_attempt is not None:
+                before_attempt()
+            LAST_REQUEST = time.monotonic()
         try:
             response = requests.request(
                 method, url, json=payload, cookies=jar,
@@ -94,14 +121,8 @@ def request(url, *, auth=False, stream=False, method="GET", payload=None, header
                 raise HTTPException(504, f"请求超时或网络错误：{type(error).__name__}") from error
             time.sleep(attempt + 1)
             continue
-        if response.status_code == 429:
-            retry_after = str(response.headers.get("Retry-After", "3"))
-            delay = min(int(retry_after), 10) if retry_after.isdigit() else 3
-            response.close()
-            if attempt == 2:
-                raise HTTPException(429, "Gaijin 请求频率限制，请稍后重试。")
-            time.sleep(delay)
-            continue
+        if is_rate_limited(response.status_code, response.headers):
+            return response
         if response.status_code >= 500 and attempt < 2:
             response.close()
             time.sleep(attempt + 1)

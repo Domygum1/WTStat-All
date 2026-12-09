@@ -188,6 +188,34 @@ with patch.object(server.wt, "request", return_value=ForbiddenListing()):
         raise AssertionError("An HTTP 403 listing must retain its status for the scan retry")
 class ValidListing(EmptyListing):
     def json(self): return {"items": [{}], "total_count": 1}
+for status_code in (423, 429, 503):
+    limited_listing = Mock(status_code=status_code, headers={"Retry-After": "90"})
+    clock = [1000.0]
+    def advance(seconds):
+        clock[0] += seconds
+        return False
+    with patch.object(replay_core.requests, "request", side_effect=[limited_listing, ValidListing()]) as official, \
+         patch.object(replay_core, "cookie", return_value="test-cookie"), \
+         patch.object(replay_core, "LAST_REQUEST", 0), \
+         patch.object(server.time, "monotonic", side_effect=lambda: clock[0]), \
+         patch.object(server.stop_event, "wait", side_effect=advance) as pause, \
+         patch.object(server.wt, "refresh_site_login") as login:
+        assert server.fetch_scan_page(7)["total_count"] == 1
+        assert [call.kwargs["json"]["page"] for call in official.call_args_list] == [7, 7]
+        assert [call.args[0] for call in pause.call_args_list] == [30, 60]
+        assert not server.stop_event.is_set()
+        assert server.status()["rate_limit_http_status"] == status_code
+        assert server.download_limits(8) == (4, 210)
+        clock[0] = 1300.0
+        assert server.download_limits(8) == (8, 0)
+        login.assert_not_called()
+    limited_listing.close.assert_called_once()
+    server.rate_limit_cooldown_until = server.rate_limit_pause_until = 0
+assert replay_core.retry_after_seconds("1") == 1
+assert replay_core.retry_after_seconds("Wed, 01 Jan 2020 00:00:00 GMT") == 0
+assert replay_core.retry_after_seconds("invalid") is None
+assert not replay_core.is_rate_limited(401, {"Retry-After": "60"})
+assert not replay_core.is_rate_limited(503, {"Retry-After": "invalid"})
 with patch.object(gaijin_login, "configured", return_value=True), \
      patch.object(gaijin_login, "refresh_cookie", return_value="new") as login, \
      patch.object(replay_core.requests, "request", return_value=ValidListing()) as official:
@@ -208,7 +236,7 @@ with patch.object(server, "fetch_page", side_effect=server.HTTPException(403, "f
      patch.object(server.stop_event, "wait", return_value=True):
     assert server.fetch_scan_page(8) is None
     fetch.assert_called_once_with(8)
-server.forbidden_cooldown_until = 0
+server.rate_limit_cooldown_until = 0
 import builtins
 real_import = builtins.__import__
 def missing_playwright(name, *args, **kwargs):
@@ -243,26 +271,27 @@ server.runtime["cookie_expired"] = False
 server.runtime["last_error"] = None
 server.runtime["stop_reason"] = None
 
-def finish_page_after_403(_items):
+def finish_page_after_rate_limit(_items):
     assert server.runtime["running"]
     assert not server.runtime["cookie_expired"]
     assert server.status()["effective_concurrency"] == 1
     server.stop_event.set()
 
-with patch.object(server, "fetch_page", side_effect=[server.HTTPException(403, "forbidden"),
-                                                    {"items": [{}]}]) as fetch, \
-     patch.object(gaijin_login, "configured", return_value=False), \
-     patch.object(server, "retry_pending"), patch.object(server, "repair_old_missing_lineups"), \
-     patch.object(server, "process_page", side_effect=finish_page_after_403) as process, \
-     patch.object(server.stop_event, "wait", return_value=False) as pause:
-    server.runtime["running"] = True
-    server.scan_loop()
-    assert [call.args[0] for call in fetch.call_args_list] == [1, 1]
-    pause.assert_called_once_with(30)
-    process.assert_called_once()
-server.forbidden_cooldown_until = 0
-server.stop_event.clear()
-server.runtime["stop_reason"] = None
+for status_code in (403, 423, 429):
+    with patch.object(server, "fetch_page", side_effect=[server.HTTPException(status_code, "limited"),
+                                                        {"items": [{}]}]) as fetch, \
+         patch.object(gaijin_login, "configured", return_value=False), \
+         patch.object(server, "retry_pending"), patch.object(server, "repair_old_missing_lineups"), \
+         patch.object(server, "process_page", side_effect=finish_page_after_rate_limit) as process, \
+         patch.object(server.stop_event, "wait", return_value=False) as pause:
+        server.runtime["running"] = True
+        server.scan_loop()
+        assert [call.args[0] for call in fetch.call_args_list] == [1, 1]
+        pause.assert_called_once_with(30)
+        process.assert_called_once()
+    server.rate_limit_cooldown_until = 0
+    server.stop_event.clear()
+    server.runtime["stop_reason"] = None
 
 with patch.object(server, "fetch_page", return_value={"items": [{}]}) as fetch, \
      patch.object(server, "retry_pending"), \
@@ -342,7 +371,7 @@ with patch.object(server, "process_replay", side_effect=[
     server.process_page([{"statisticGroup": "aircraft", "gameMode": "realistic"}])
     assert process.call_count == 2
 
-# A 403 received mid-page drains active slots, then restores capacity on the same page.
+# A 423 received mid-page drains active slots, then restores capacity on the same page.
 queued = []
 sizes = []
 now = 1000.0
@@ -360,9 +389,9 @@ def finish_download(futures, *, timeout, return_when):
     global now
     sizes.append(len(futures))
     if len(sizes) == 1:
-        server.slow_downloads_after_403()
+        server.slow_downloads(server.HTTPException(423, "结算段 HTTP 423"))
     if len(sizes) == 4:
-        assert timeout == server.FORBIDDEN_COOLDOWN_SECONDS
+        assert timeout == server.RATE_LIMIT_COOLDOWN_SECONDS
         now += timeout
         return set(), set(futures)
     return {next(iter(futures))}, set()
@@ -376,7 +405,7 @@ with patch.object(server.time, "monotonic", side_effect=lambda: now), \
 assert queued == list(range(8))
 assert sizes[:5] == [4, 3, 2, 2, 4]
 server.save_setting("concurrency", 2)
-server.forbidden_cooldown_until = 0
+server.rate_limit_cooldown_until = 0
 server.runtime["phase"] = None
 assert server.is_real_player("123", "notrobot_1")
 assert not server.is_real_player("-12", "player")
@@ -448,7 +477,7 @@ with patch.object(server, "download_last_part", side_effect=server.HTTPException
     server.process_replay({**bot_only_item, "sessionIdHex": forbidden_sid})
 assert not server.stop_event.is_set()
 assert server.status()["effective_concurrency"] == 1
-assert server.status()["forbidden_cooldown_seconds"] > 0
+assert server.status()["rate_limit_cooldown_seconds"] > 0
 with server.db() as connection:
     assert tuple(connection.execute("SELECT status,error FROM replays WHERE sid=?",
                                     (forbidden_sid,)).fetchone()) == ("pending", "结算段 HTTP 403")
@@ -457,7 +486,7 @@ server.init_db()
 with server.db() as connection:
     assert connection.execute("SELECT status FROM replays WHERE sid=?",
                               (forbidden_sid,)).fetchone()[0] == "pending"
-server.forbidden_cooldown_until = 0
+server.rate_limit_cooldown_until = 0
 with patch.object(server, "download_last_part", return_value=Path("ignored.wrpl")) as download, \
      patch.object(server.wt, "parse_replay", return_value={"players": [bot]}):
     server.process_replay(bot_only_item)
@@ -718,6 +747,16 @@ with server.db() as connection:
     connection.execute("INSERT INTO samples(sid,uid,player_name,mode,team,party_key,stats_json) "
                        "VALUES(?,'4014227','RXDimA','air',1,'solo:4014227',?)",
                        (legacy_sid, json.dumps({"score": 717})))
+with patch.object(server, "download_last_part",
+                  side_effect=server.HTTPException(429, "结算段 HTTP 429")):
+    server.repair_old_missing_lineups()
+assert not server.stop_event.is_set()
+assert server.status()["rate_limit_http_status"] == 429
+with server.db() as connection:
+    assert connection.execute("SELECT retryable FROM lineup_repair_attempts WHERE sid=?",
+                              (legacy_sid,)).fetchone()[0] == 1
+    connection.execute("UPDATE lineup_repair_attempts SET checked_at=0 WHERE sid=?", (legacy_sid,))
+server.rate_limit_cooldown_until = 0
 with patch.object(server, "download_last_part", return_value=Path("0003.wrpl")), \
      patch.object(server, "parse_with_lineup_fallback",
                   return_value={"players": [{**resolved_player, "uid": "4014227",
@@ -791,19 +830,22 @@ with patch.object(server, "download_last_part", return_value=Path("ignored.wrpl"
     server.process_replay({**bot_only_item, "sessionIdHex": new_sid})
     short_sid = "be95b0800065709"
     server.process_replay({**bot_only_item, "sessionIdHex": short_sid})
-limit_sid = "abababababababe1"
-with patch.object(server, "download_last_part",
-                  side_effect=server.HTTPException(429, "rate limited")):
-    server.process_replay({**bot_only_item, "sessionIdHex": limit_sid})
-assert server.stop_event.is_set()
-assert "429" in server.runtime["last_error"]
+for status_code, limit_sid in [(423, "abababababababe1"), (429, "abababababababe3")]:
+    replay_response = Mock(status_code=status_code, headers={})
+    with patch.object(server.wt, "request", return_value=replay_response) as official:
+        server.process_replay({**bot_only_item, "sessionIdHex": limit_sid})
+        official.assert_called_once()
+    assert not server.stop_event.is_set()
+    assert server.status()["rate_limit_http_status"] == status_code
+    assert str(status_code) in server.runtime["last_notice"]
+    with server.db() as connection:
+        assert tuple(connection.execute("SELECT status,error FROM replays WHERE sid=?",
+                                        (limit_sid,)).fetchone()) == ("pending", f"结算段 HTTP {status_code}")
 with patch.object(server, "download_last_part", return_value=Path("ignored.wrpl")), \
      patch.object(server, "parse_with_lineup_fallback", return_value={"players": [human, other_human]}):
     server.process_replay({**bot_only_item, "sessionIdHex": "abababababababe2"})
-assert "429" in server.runtime["last_error"]  # Another worker must not hide the stop reason.
-server.record_error("abababababababe3", bot_only_item, "another replay failed")
-assert "429" in server.runtime["last_error"]
-server.stop_event.clear()
+assert server.status()["rate_limit_http_status"] == 429
+server.rate_limit_cooldown_until = 0
 assert server.valid_sid(short_sid)
 assert not server.valid_sid(short_sid + "00")
 response = Mock(status_code=200, headers={"Content-Length": "1235"})
@@ -968,6 +1010,7 @@ with server.db() as connection:
 # Use the public production version to filter the actual scan before any download.
 class LauncherVersion:
     status_code = 200
+    headers = {}
     def __init__(self, text): self.text = text
     def __enter__(self): return self
     def __exit__(self, *exc): pass
