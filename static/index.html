@@ -14,7 +14,7 @@
 @font-face{font-family:WTSymbols;src:url('/fonts/wt-symbols.ttf') format('truetype');font-display:swap}.vehicle-chip{font-family:WTSymbols,Inter,"Segoe UI","Microsoft YaHei",sans-serif}.recent-team{margin-top:18px}.recent-team h4{margin:0 0 7px;padding:7px 10px;border-left:3px solid #719dbd;border-radius:5px;background:#203548;color:#b5d9f0;font-size:14px}.recent-team.team-red h4{border-color:#bd7d7c;background:#372b34;color:#ecc0ba}.recent-team.team-unknown h4{border-color:#8998a5;background:#263441;color:#c0cbd3}.recent-team .sort-button{display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;width:100%;padding:3px 2px;border:0;background:transparent;color:inherit;font-weight:600;white-space:nowrap}.recent-team th:first-child .sort-button{justify-content:flex-start}.recent-team .sort-button:hover,.recent-team .sort-button:focus-visible{color:#ffe1a0;background:#34485b;border-radius:4px}.recent-team .sort-indicator{color:#f0c270}.recent-team th[aria-sort="ascending"] .sort-indicator,.recent-team th[aria-sort="descending"] .sort-indicator{color:#f0c270}
 .repeat-list table{min-width:600px}.repeat-list tbody tr{cursor:pointer}.repeat-list tbody tr:focus-visible{outline:2px solid #f0c270;outline-offset:-2px}.repeat-name{font-weight:600;color:#d8ebf8}.repeat-uid{display:block;color:#94adbf;font-size:11px;font-weight:400}.repeat-open{color:#e8bd78;font-size:12px;margin-left:7px}.repeat-detail{margin-top:15px;padding:15px;border:1px solid #435a6c;border-radius:10px;background:#142330}.repeat-detail h3{margin:0}.repeat-detail .table-wrap{margin-top:10px}.repeat-detail table{min-width:820px}.repeat-detail .muted{margin:7px 0}
 .repeat-controls{display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin:12px 0}.repeat-controls label,.repeat-detail .repeat-view-label{color:#b8c9d8;font-size:13px}.repeat-controls select,.repeat-detail .repeat-view-label select{display:block;margin-top:5px;background:#101b27;border:1px solid #536b80;color:#f5f8fc;border-radius:7px;padding:8px 10px;min-width:125px}.repeat-detail .repeat-view-label{margin-right:12px}.repeat-list .sort-button{display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;width:100%;padding:3px 2px;border:0;background:transparent;color:inherit;font-weight:600;white-space:nowrap}.repeat-list th:first-child .sort-button{justify-content:flex-start}.repeat-list .sort-button:hover,.repeat-list .sort-button:focus-visible{color:#ffe1a0;background:#34485b;border-radius:4px}.repeat-list th[aria-sort="ascending"] .sort-indicator,.repeat-list th[aria-sort="descending"] .sort-indicator{color:#f0c270}.repeat-detail table{min-width:820px}.repeat-detail .vehicle-list{max-width:350px}
-.chart-column{min-width:82px;width:82px}.chart-column .label{font-size:11px}.recent-team .team-br-note{display:block;font-size:12px;font-weight:400;margin-top:2px}</style></head><body>
+.chart-column{min-width:82px;width:82px}.chart-column .label{font-size:11px}.recent-team .team-br-note{display:block;font-size:12px;font-weight:400;margin-top:2px}.match-average-table{min-width:0}</style></head><body>
 <header><h1>WTStat all</h1><p>官网 Replay 增量采样 · 历史空战与历史陆战 · 独立运行于 127.0.0.1:8767</p><p id="mysqlSyncStatus" aria-live="polite">MySQL 上传：未启用</p></header>
 <main>
 <section class="panel"><div class="row"><h2>采集控制</h2><span class="spacer"></span></div>
@@ -48,6 +48,7 @@
 <p class="foot">每个非自动小队在每局计 1 个样本；单排玩家各计 1 个，自动小队视为单排。选定国家时须填写完整的队伍国籍组合，顺序不限；无法可靠还原队伍的旧样本不计入统计。对局权重区间上限为本局最高权重；下限只在上限以下 1.0 以内寻找最低的已知组队权重，更低的玩家不计入此图及统计。若该范围没有已知权重，下限暂按上限减 1.0 估计。平均值、中位数和标准差按区间上限计算；临近模式权重上限的班长率按区间下限判定。标准差为总体标准差。</p></section>
 
 <section class="panel"><h2>全部组队权重</h2><p class="muted">点击表头排序；再次点击切换升序或降序。点击一行查看该权重的分布。国家、队友、模式和时间段筛选同时应用于下表。</p><div class="table-wrap"><table class="overview-table"><thead><tr id="overviewHead"><th scope="col">组队权重</th><th scope="col">样本量</th><th scope="col">平均值</th><th scope="col">中位数</th><th scope="col">标准差</th><th scope="col">班长率</th><th scope="col">大班长率</th><th scope="col">小班长率</th><th scope="col">小壮丁率</th><th scope="col">大壮丁率</th></tr></thead><tbody id="overview"></tbody></table></div></section>
+<section class="panel"><h2>全场平均权重</h2><p class="muted">按对局最高权重分档，每场计一次。使用上方选择的模式和时间段。</p><div class="table-wrap"><table class="match-average-table"><thead><tr><th scope="col">对局最高权重</th><th scope="col">全场平均权重</th></tr></thead><tbody id="matchAverageRows"></tbody></table></div><p id="matchAverageMessage" class="muted" aria-live="polite">正在读取…</p></section>
 <section class="panel"><h2>重复取样玩家</h2><p class="muted">先选择模式和最低出现场次，再对符合条件的玩家排序并显示指定人数。排除 Replay 中的 coop/Bot 条目；列表平均得分只使用已记录得分的对局。点击玩家查看各模式、各组队权重的详细战绩。</p><div class="repeat-controls"><label>模式<select id="repeatMode"><option value="" selected>全部</option><option value="air">历史空战</option><option value="ground">历史陆战</option></select></label><label>最低出现场次<select id="repeatMinimum"><option value="5">5 场</option><option value="10" selected>10 场</option><option value="20">20 场</option><option value="50">50 场</option><option value="100">100 场</option><option value="200">200 场</option><option value="500">500 场</option><option value="1000">1000 场</option></select></label><label>显示玩家数量<select id="repeatLimit"><option value="10">10 人</option><option value="20" selected>20 人</option><option value="50">50 人</option><option value="100">100 人</option><option value="200">200 人</option><option value="500">500 人</option><option value="1000">1000 人</option></select></label><span id="repeatShown" class="muted"></span></div><div class="table-wrap repeat-list"><table><thead><tr id="repeatHead"><th scope="col">玩家</th><th scope="col">取样场数</th><th scope="col">最常见组队权重</th><th scope="col">平均得分</th></tr></thead><tbody id="repeatPlayers"></tbody></table></div><div id="repeatDetail" class="repeat-detail" hidden><div class="row"><h3 id="repeatDetailTitle">玩家战绩</h3><span class="spacer"></span><label class="repeat-view-label">查看方式<select id="repeatView"><option value="weight">按权重汇总</option><option value="vehicle">按载具拆分</option></select></label><button type="button" id="closeRepeatDetail" class="secondary">关闭详情</button></div><p class="muted">K = 对空击杀＋地面击杀；K/D = 总 K ÷ 死亡次数；K/R = 总 K ÷ 有击杀数据的对局数。平均得分只用有得分的对局。旧样本缺失战绩时不计入相应指标；零死亡且有击杀时 K/D 显示 ∞。最常用载具只在空战展示，按单一配置载具出现的局数统计；Replay 不能证明每局都实际出击。按载具拆分也只统计这类空战对局；陆战多载具阵容不拆分整局战绩。</p><p id="repeatDetailMessage" class="muted"></p><div class="table-wrap"><table><thead><tr><th scope="col">模式</th><th scope="col">组队权重</th><th scope="col">取样场数</th><th scope="col">K/D</th><th scope="col">K/R</th><th scope="col">平均得分</th><th scope="col" id="repeatVehicleHead">最常用载具（空战）</th></tr></thead><tbody id="repeatGroups"></tbody></table></div></div></section>
 <section class="panel"><h2>最近处理的对局</h2><p class="muted">点击一场查看数据库中保存的全部玩家数据。以下显示最近处理的 100 场；对局详情无需重新下载。</p><div class="table-wrap recent-list"><table><thead><tr><th>Session ID</th><th>开始时间（UTC）</th><th>地图</th><th>模式</th><th>玩家数</th><th>对局权重</th></tr></thead><tbody id="recent"></tbody></table></div><div id="recentDetail" class="recent-detail" hidden><div class="row"><h3 id="recentDetailTitle">对局玩家数据</h3><span class="spacer"></span><button type="button" id="closeRecentDetail" class="secondary">关闭详情</button></div><p id="recentDetailMeta" class="meta"></p><p class="note">载具为配置阵容，不证明实际出击；结算战绩直接来自末段。点击各列表头排序。旧样本缺失字段显示 N/A。</p><p id="recentDetailMessage" class="muted"></p><div id="recentTeams"></div></div></section>
 </main><script>
@@ -126,7 +127,46 @@ function renderAnalytics(data){const s=data.selected;metric('sampleCount',s.samp
  const chart=$('chart');chart.replaceChildren();const peak=Math.max(1,...data.distribution.map(x=>x.count));for(const bin of data.distribution){const col=document.createElement('div');col.className='chart-column';col.title=`对局权重 ${brRange([bin.min_br,bin.max_br])}：${bin.count} 条`;const count=document.createElement('div');count.className='count';count.textContent=bin.count||'';const bar=document.createElement('div');bar.className='bar';bar.style.height=(bin.count?Math.max(3,bin.count/peak*155):0)+'px';const label=document.createElement('div');label.className='label';label.textContent=brRange([bin.min_br,bin.max_br]);col.append(count,bar,label);chart.append(col)}
  overviewItems=data.overview;selectedWeight=s.weight;renderOverview()}
 function clearAnalytics(){for(const id of ['sampleCount','mean','median','stddev','max','min','leader','bigLeader','smallLeader','smallUnderdog','bigUnderdog'])$(id).textContent='—';$('chartTitle').textContent='· 请完成筛选条件';$('chart').replaceChildren();overviewItems=[];renderOverview()}
-async function loadAnalytics(){const version=++analyticsVersion;if(lastStatus&&lastStatus.interval_rule!=='bounded-1.0-v1'){clearAnalytics();return}if(!filterReady()){clearAnalytics();return}const query=new URLSearchParams({mode:$('mode').value,weight:$('weight').value,country:$('country').value,teammate_count:$('teammateCount').value,teammate1:$('teammate1').value,teammate2:$('teammate2').value,teammate3:$('teammate3').value,time_start:$('timeStart').value,time_end:$('timeEnd').value,tz_offset:$('timeZone').value});try{const data=await api('/api/analytics?'+query);if(version===analyticsVersion)renderAnalytics(data)}catch(error){if(version===analyticsVersion)showMessage('统计读取失败：'+error.message,true)}}
+let matchAverageVersion=0;
+async function loadMatchAverages(filters){
+ const version=++matchAverageVersion,body=$('matchAverageRows'),message=$('matchAverageMessage');
+ try{
+  const data=await api('/api/match-average-br?'+new URLSearchParams(filters));
+  if(version!==matchAverageVersion)return;
+  body.replaceChildren();
+  for(const item of data.items){
+   const row=document.createElement('tr');
+   row.title=`${item.matches.toLocaleString('zh-CN')} 场有效对局`;
+   makeCell(row,fmt(item.weight));
+   makeCell(row,fmt(item.average,3));
+   body.append(row);
+  }
+  message.className='muted';
+  message.textContent=data.items.length?'':'此模式和时间段暂无已记录的全场均值。';
+  message.hidden=Boolean(data.items.length);
+ }catch(error){
+  if(version!==matchAverageVersion)return;
+  body.replaceChildren();
+  message.className='error';
+  message.textContent='全场平均权重读取失败：'+error.message;
+  message.hidden=false;
+ }
+}
+async function loadAnalytics(){
+ const version=++analyticsVersion;
+ const filters={mode:$('mode').value,time_start:$('timeStart').value,time_end:$('timeEnd').value,tz_offset:$('timeZone').value};
+ const averages=loadMatchAverages(filters);
+ if((lastStatus&&lastStatus.interval_rule!=='bounded-1.0-v1')||!filterReady()){
+  clearAnalytics();
+  return averages;
+ }
+ const query=new URLSearchParams({...filters,weight:$('weight').value,country:$('country').value,teammate_count:$('teammateCount').value,teammate1:$('teammate1').value,teammate2:$('teammate2').value,teammate3:$('teammate3').value});
+ try{
+  const data=await api('/api/analytics?'+query);
+  if(version===analyticsVersion)renderAnalytics(data);
+ }catch(error){if(version===analyticsVersion)showMessage('统计读取失败：'+error.message,true)}
+ await averages;
+}
 const repeatSort={key:'appearances',direction:'desc'};
 const repeatSortKeys=['player_name','appearances','most_common_br','average_score'];
 function setupRepeatSort(){[...$('repeatHead').children].forEach((th,index)=>{const key=repeatSortKeys[index],label=th.textContent;th.dataset.sort=key;const button=document.createElement('button'),indicator=document.createElement('span');button.type='button';button.className='sort-button';button.append(document.createTextNode(label));indicator.className='sort-indicator';indicator.setAttribute('aria-hidden','true');button.append(indicator);button.onclick=()=>{if(repeatSort.key===key)repeatSort.direction=repeatSort.direction==='desc'?'asc':'desc';else{repeatSort.key=key;repeatSort.direction=key==='player_name'?'asc':'desc'};loadRepeatPlayers()};th.replaceChildren(button)});$('repeatMode').onchange=loadRepeatPlayers;$('repeatMinimum').onchange=loadRepeatPlayers;$('repeatLimit').onchange=loadRepeatPlayers;updateRepeatSort()}

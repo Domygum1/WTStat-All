@@ -7,6 +7,7 @@ import ipaddress
 import mysql.connector
 
 from mysql_schema import SCHEMA
+from mysql_sync import MATCH_AVERAGE_COLUMNS
 
 
 def main() -> None:
@@ -37,6 +38,11 @@ def main() -> None:
                                      ("squad_country_names", "LONGTEXT")):
                 if name not in columns:
                     cursor.execute(f"ALTER TABLE `samples` ADD COLUMN `{name}` {field_type}")
+            cursor.execute("SHOW COLUMNS FROM `matches`")
+            columns = {row[0] for row in cursor.fetchall()}
+            for name in MATCH_AVERAGE_COLUMNS:
+                if name not in columns:
+                    cursor.execute(f"ALTER TABLE `matches` ADD COLUMN `{name}` DOUBLE")
             cursor.execute("CREATE USER IF NOT EXISTS %s@%s IDENTIFIED BY %s",
                            ("wt_collector", laptop_ip, collector_password))
             cursor.execute("ALTER USER %s@%s IDENTIFIED BY %s",

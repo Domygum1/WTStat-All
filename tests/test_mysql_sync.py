@@ -13,7 +13,7 @@ class FakeCursor:
     def __init__(self, remote):
         self.remote = remote
 
-    def execute(self, sql, params):
+    def execute(self, sql, params=None):
         self.remote.statements.append((sql, params))
         if self.remote.fail:
             raise RuntimeError("remote unavailable")
@@ -21,16 +21,20 @@ class FakeCursor:
     def executemany(self, sql, rows):
         self.remote.statements.append((sql, rows))
 
+    def fetchall(self):
+        return [(name,) for name in self.remote.match_columns]
+
     def close(self):
         pass
 
 
 class FakeRemote:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, match_columns=mysql_sync.MATCH_COLUMNS):
         self.statements = []
         self.commits = 0
         self.rollbacks = 0
         self.fail = fail
+        self.match_columns = match_columns
 
     def cursor(self):
         return FakeCursor(self)
@@ -155,6 +159,28 @@ class MySQLSyncTest(unittest.TestCase):
             db.commit()
         self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote), 1)
         self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 0)
+
+    def test_match_averages_follow_remote_schema(self):
+        mysql_sync.install_outbox(self.main, self.battle, self.config)
+        with closing(sqlite3.connect(self.battle)) as db:
+            db.execute("UPDATE matches SET match_average_player_br=13.0, "
+                       "team1_average_player_br=12.7, team2_average_player_br=13.3 WHERE sid='abc'")
+            db.commit()
+        remote = FakeRemote()
+        columns = mysql_sync.remote_match_columns(remote)
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote, match_columns=columns), 1)
+        (_, rows), = [(sql, rows) for sql, rows in remote.statements if sql.startswith("INSERT INTO `matches`")]
+        self.assertEqual(rows[0][-3:], ("13.0", "12.7", "13.3"))
+
+        with closing(sqlite3.connect(self.battle)) as db:
+            db.execute("UPDATE matches SET match_average_player_br=13.1 WHERE sid='abc'")
+            db.commit()
+        legacy = FakeRemote(match_columns=mysql_sync.LEGACY_MATCH_COLUMNS)
+        columns = mysql_sync.remote_match_columns(legacy)
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, legacy, match_columns=columns), 1)
+        (sql, rows), = [(sql, rows) for sql, rows in legacy.statements if sql.startswith("INSERT INTO `matches`")]
+        self.assertNotIn("average_player_br", sql)
+        self.assertEqual(len(rows[0]), len(mysql_sync.LEGACY_MATCH_COLUMNS))
 
     def test_remote_failure_keeps_outbox(self):
         mysql_sync.install_outbox(self.main, self.battle, self.config)

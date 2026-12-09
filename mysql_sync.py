@@ -16,10 +16,13 @@ from pathlib import Path
 REPLAY_COLUMNS = ("sid", "start_utc", "map", "mode", "group_name", "last_part",
                   "status", "error", "player_count", "match_br", "processed_at",
                   "team_br_json", "br_ceiling_tick")
-MATCH_COLUMNS = ("sid", "start_utc", "map", "mode", "player_count", "last_part",
-                 "processed_at", "match_br_min", "match_br_max", "team1_br_min",
-                 "team1_br_max", "team1_average_squad_br", "team2_br_min",
-                 "team2_br_max", "team2_average_squad_br")
+LEGACY_MATCH_COLUMNS = ("sid", "start_utc", "map", "mode", "player_count", "last_part",
+                        "processed_at", "match_br_min", "match_br_max", "team1_br_min",
+                        "team1_br_max", "team1_average_squad_br", "team2_br_min",
+                        "team2_br_max", "team2_average_squad_br")
+MATCH_AVERAGE_COLUMNS = ("match_average_player_br", "team1_average_player_br",
+                         "team2_average_player_br")
+MATCH_COLUMNS = (*LEGACY_MATCH_COLUMNS, *MATCH_AVERAGE_COLUMNS)
 SAMPLE_COLUMNS = ("sid", "uid", "player_name", "country", "country_code",
                   "country_name", "squad_br", "match_br", "mode", "squad_countries",
                   "squad_country_codes", "squad_country_names", "party_key",
@@ -169,7 +172,8 @@ def _replace_remote_batch(cursor, table: str, columns: tuple[str, ...],
         cursor.executemany(f"INSERT INTO `{table}` ({fields}) VALUES ({placeholders})", rows)
 
 
-def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40) -> int:
+def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40, *,
+               match_columns: tuple[str, ...] = MATCH_COLUMNS) -> int:
     """Send many sessions per transaction, then acknowledge unchanged generations."""
     with _local_connection(main_db, battle_db) as local:
         batch = _pending(local, limit)
@@ -181,7 +185,7 @@ def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40) -> int:
         samples = []
         for sid in sids:
             replay = _row(local, "replays", REPLAY_COLUMNS, sid)
-            match = _row(local, "battle.matches", MATCH_COLUMNS, sid)
+            match = _row(local, "battle.matches", match_columns, sid)
             if replay:
                 replays.append(replay)
             if match:
@@ -190,7 +194,7 @@ def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40) -> int:
     cursor = remote.cursor()
     try:
         _replace_remote_batch(cursor, "samples", SAMPLE_COLUMNS, sids, samples)
-        _replace_remote_batch(cursor, "matches", MATCH_COLUMNS, sids, matches)
+        _replace_remote_batch(cursor, "matches", match_columns, sids, matches)
         _replace_remote_batch(cursor, "replays", REPLAY_COLUMNS, sids, replays)
         remote.commit()
     except Exception:
@@ -214,6 +218,16 @@ def _pending_count(main_db: Path, battle_db: Path) -> int:
                    for schema in ("main", "battle"))
 
 
+def remote_match_columns(remote) -> tuple[str, ...]:
+    cursor = remote.cursor()
+    try:
+        cursor.execute("SHOW COLUMNS FROM `matches`")
+        available = {row[0] for row in cursor.fetchall()}
+    finally:
+        cursor.close()
+    return (*LEGACY_MATCH_COLUMNS, *(name for name in MATCH_AVERAGE_COLUMNS if name in available))
+
+
 def _run(main_db: Path, battle_db: Path, config: dict) -> None:
     try:
         import mysql.connector
@@ -225,9 +239,10 @@ def _run(main_db: Path, battle_db: Path, config: dict) -> None:
         try:
             remote = mysql.connector.connect(**config, connection_timeout=6,
                                              autocommit=False)
+            match_columns = remote_match_columns(remote)
             _set_state(connected=True, last_error=None)
             while not _stop.is_set():
-                count = sync_batch(main_db, battle_db, remote)
+                count = sync_batch(main_db, battle_db, remote, match_columns=match_columns)
                 _set_state(uploaded=status()["uploaded"] + count,
                            pending=_pending_count(main_db, battle_db))
                 if not count:

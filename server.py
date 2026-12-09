@@ -12,6 +12,7 @@ import time
 import tempfile
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -134,6 +135,13 @@ def init_db() -> None:
                            "match_br_min REAL, match_br_max REAL, "
                            "team1_br_min REAL, team1_br_max REAL, team1_average_squad_br REAL, "
                            "team2_br_min REAL, team2_br_max REAL, team2_average_squad_br REAL)")
+        match_columns = {row["name"] for row in connection.execute("PRAGMA battle.table_info(matches)")}
+        for name in mysql_sync.MATCH_AVERAGE_COLUMNS:
+            if name not in match_columns:
+                connection.execute(f"ALTER TABLE battle.matches ADD COLUMN {name} REAL")
+        connection.execute("CREATE INDEX IF NOT EXISTS battle.matches_average_br ON matches "
+                           "(mode,match_br_max,match_average_player_br,start_utc) "
+                           "WHERE match_average_player_br IS NOT NULL")
         connection.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS replays ("
                            "sid TEXT PRIMARY KEY, start_utc TEXT, map TEXT, mode TEXT, group_name TEXT, "
@@ -383,6 +391,22 @@ def rated_real_players(data: dict) -> tuple[list[dict], float | None]:
     return players, rated.get("match_br")
 
 
+def player_br_averages(players: Iterable[tuple[int | None, float | None]],
+                       mode: str) -> tuple[float | None, float | None, float | None]:
+    """Average individual lineup BRs once per player, with complete ratings per group."""
+    ratings = [(team, rating_tick(br, mode)) for team, br in players]
+
+    def average(values):
+        ticks = list(values)
+        return sum(ticks) / (10 * len(ticks)) if ticks and None not in ticks else None
+
+    overall = average(tick for _, tick in ratings)
+    if any(team not in (1, 2) for team, _ in ratings):
+        return overall, None, None
+    return (overall, average(tick for team, tick in ratings if team == 1),
+            average(tick for team, tick in ratings if team == 2))
+
+
 def decoded_team_br(value: str | None) -> tuple[dict, list[float] | None]:
     try:
         teams = json.loads(value) if value else {}
@@ -405,15 +429,14 @@ BATTLE_BR_FIELDS = {
     "team1": ("team1_br_min", "team1_br_max", "team1_average_squad_br"),
     "team2": ("team2_br_min", "team2_br_max", "team2_average_squad_br"),
 }
-BATTLE_COLUMNS = ("sid", "start_utc", "map", "mode", "player_count", "last_part",
-                  "processed_at", *BATTLE_BR_FIELDS["match"],
-                  *BATTLE_BR_FIELDS["team1"], *BATTLE_BR_FIELDS["team2"])
+BATTLE_COLUMNS = mysql_sync.MATCH_COLUMNS
 
 
 def battle_values(sid: str, start: str | None, replay_map: str | None, mode: str,
                   player_count: int | None, last_part: int | None,
                   processed_at: float | None, match_br: float | None,
-                  team_br_json: str | None, squad_brs=None) -> tuple:
+                  team_br_json: str | None, squad_brs=None, *,
+                  averages=(None, None, None)) -> tuple:
     teams, _ = decoded_team_br(team_br_json)
     sides = [teams.get(str(team)) for team in (1, 2)]
     def field(side, key):
@@ -423,7 +446,7 @@ def battle_values(sid: str, start: str | None, replay_map: str | None, mode: str
     return (sid, start, replay_map, mode, player_count, last_part, processed_at,
             bounded_match_min(mode, match_br, squad_brs), match_br,
             *(field(side, key) for side in sides
-              for key in ("min", "max", "average_squad_br")))
+              for key in ("min", "max", "average_squad_br")), *averages)
 
 
 def save_battle(connection: sqlite3.Connection, values: tuple, *, only_missing: bool = False) -> None:
@@ -508,7 +531,7 @@ def repair_missing_battle_ratings() -> dict[str, int]:
     repaired = unresolved = 0
     with db() as connection:
         battles = connection.execute(
-            "SELECT b.sid,b.mode FROM battle.matches b JOIN replays r ON r.sid=b.sid "
+            "SELECT b.sid,b.mode,b.player_count FROM battle.matches b JOIN replays r ON r.sid=b.sid "
             "WHERE (b.match_br_max IS NULL OR b.match_br_min IS NULL) "
             "AND r.status='done' AND EXISTS (SELECT 1 FROM samples s "
             "WHERE s.sid=b.sid AND s.configured_vehicles LIKE '%\"mrank\"%')").fetchall()
@@ -550,13 +573,20 @@ def repair_missing_battle_ratings() -> dict[str, int]:
             fill_bot_team_br(teams, {row["team"] for row in rated_rows}, match_br, mode)
             sides = [teams[str(team)] for team in (1, 2)]
             lower = bounded_match_min(mode, match_br, squad_brs)
+            averages = (None, None, None)
+            if battle["player_count"] == len(rated_rows):
+                averages = player_br_averages(
+                    ((row["team"], br) for row, br in zip(rated_rows, lineups)), mode)
             connection.execute(
                 "UPDATE battle.matches SET match_br_min=?,match_br_max=?,"
                 "team1_br_min=?,team1_br_max=?,team1_average_squad_br=?,"
-                "team2_br_min=?,team2_br_max=?,team2_average_squad_br=? WHERE sid=?",
+                "team2_br_min=?,team2_br_max=?,team2_average_squad_br=?,"
+                "match_average_player_br=COALESCE(?,match_average_player_br),"
+                "team1_average_player_br=COALESCE(?,team1_average_player_br),"
+                "team2_average_player_br=COALESCE(?,team2_average_player_br) WHERE sid=?",
                 (lower, match_br,
                  *(side.get(field) if side else None for side in sides
-                   for field in ("min", "max", "average_squad_br")), sid))
+                   for field in ("min", "max", "average_squad_br")), *averages, sid))
             connection.execute("UPDATE replays SET match_br=?,team_br_json=?,"
                                "br_ceiling_tick=? WHERE sid=?",
                                (match_br, json.dumps(teams), BR_CEILINGS[mode], sid))
@@ -1014,10 +1044,11 @@ def process_replay(item: dict) -> None:
                 (sid, replay_start, item.get("missionName"), "realistic", mode,
                  last_part, len(data["players"]), match_br, processed_at, team_summary,
                  BR_CEILINGS[mode]))
+            averages = player_br_averages(((p.get("team"), p.get("max_br")) for p in real_players), mode)
             save_battle(connection, battle_values(
                 sid, replay_start, item.get("missionName"), mode, len(data["players"]),
                 last_part, processed_at, match_br, team_summary,
-                (player.get("squad_br") for player in real_players)))
+                (player.get("squad_br") for player in real_players), averages=averages))
         with guard:
             if previous and previous["status"] == "error":
                 runtime["errors"] = max(0, runtime["errors"] - 1)
@@ -1142,10 +1173,11 @@ def repair_old_missing_lineups() -> None:
             data["battle_group"] = "aircraft" if row["group_name"] == "air" else "tank"
             players, match_br = rated_real_players(data)
             summary = json.dumps(team_br_summary(players, row["group_name"], match_br))
+            averages = player_br_averages(((p.get("team"), p.get("max_br")) for p in players), row["group_name"])
             values = battle_values(
                 sid, row["start_utc"], row["map"], row["group_name"],
                 row["player_count"], last_part, row["processed_at"],
-                match_br, summary, (player.get("squad_br") for player in players))
+                match_br, summary, (player.get("squad_br") for player in players), averages=averages)
             if values[7] is None or match_br is None:
                 # The saved result still lacks a usable match maximum.
                 with db() as connection:
@@ -1594,6 +1626,35 @@ def rate_bucket(mode: str, squad_tick: int, match_tick: int,
     return buckets.get(gap)
 
 
+def time_window(time_start: int, time_end: int, tz_offset: int) -> tuple[str, tuple]:
+    if not (0 <= time_start < 1440 and 0 < time_end <= 1440 and
+            time_start % 30 == time_end % 30 == 0 and time_start != time_end and
+            -720 <= tz_offset <= 840):
+        raise HTTPException(400, "时间段必须使用 00:00–24:00 内的半小时间隔，且起止时间不能相同。")
+    if (time_start, time_end) == (0, 1440):
+        return "", ()
+    clock = "strftime('%H:%M', start_utc, ?)"
+    modifier = f"{tz_offset:+d} minutes"
+    start = f"{time_start // 60:02d}:{time_start % 60:02d}"
+    end = f"{time_end // 60:02d}:{time_end % 60:02d}"
+    operator = "AND" if time_start < time_end else "OR"
+    return f"({clock} >= ? {operator} {clock} < ?)", (modifier, start, modifier, end)
+
+
+@app.get("/api/match-average-br")
+def match_average_br(mode: str = Query("air", pattern="^(air|ground)$"),
+                     time_start: int = 0, time_end: int = 1440, tz_offset: int = 0):
+    time_filter, params = time_window(time_start, time_end, tz_offset)
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT match_br_max AS weight, AVG(match_average_player_br) AS average, COUNT(*) AS matches "
+            "FROM battle.matches WHERE mode=? AND match_average_player_br IS NOT NULL "
+            + (f"AND {time_filter} " if time_filter else "")
+            + "GROUP BY match_br_max ORDER BY match_br_max", (mode, *params))
+        items = [dict(row) for row in rows if rating_tick(row["weight"], mode) is not None]
+    return {"mode": mode, "items": items}
+
+
 def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
                        party_size: int | None, time_start: int = 0,
                        time_end: int = 1440, tz_offset: int = 0
@@ -1601,17 +1662,8 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
                                   dict[int, Counter[tuple[int | None, int]]],
                                   dict[int, Counter[int]]]:
     """Count each squad once; recover complete legacy squads from member rows."""
-    time_clause = ""
-    time_params: tuple = ()
-    if (time_start, time_end) != (0, 1440):
-        clock = "strftime('%H:%M', start_utc, ?)"
-        modifier = f"{tz_offset:+d} minutes"
-        start = f"{time_start // 60:02d}:{time_start % 60:02d}"
-        end = f"{time_end // 60:02d}:{time_end % 60:02d}"
-        operator = "AND" if time_start < time_end else "OR"
-        time_clause = (f" AND s.sid IN (SELECT sid FROM replays WHERE "
-                       f"({clock} >= ? {operator} {clock} < ?))")
-        time_params = (modifier, start, modifier, end)
+    time_filter, time_params = time_window(time_start, time_end, tz_offset)
+    time_clause = f" AND s.sid IN (SELECT sid FROM replays WHERE {time_filter})" if time_filter else ""
     known: dict[tuple[str, str], list] = {}
     legacy: Counter[tuple] = Counter()
     with db() as connection:
@@ -1712,10 +1764,6 @@ def analytics(mode: str = Query("air", pattern="^(air|ground)$"),
     tick = rating_tick(weight, mode)
     if tick is None:
         raise HTTPException(400, "所选权重不属于该模式范围。")
-    if not (0 <= time_start < 1440 and 0 < time_end <= 1440 and
-            time_start % 30 == time_end % 30 == 0 and time_start != time_end and
-            -720 <= tz_offset <= 840):
-        raise HTTPException(400, "时间段必须使用 00:00–24:00 内的半小时间隔，且起止时间不能相同。")
     if country and country not in COUNTRIES:
         raise HTTPException(400, "未知科技树国家。")
     if teammate_count not in ("", "0", "1", "2", "3"):
@@ -2273,7 +2321,8 @@ def import_battles_file(path: Path) -> dict:
         try:
             with path.open("r", encoding="utf-8-sig", newline="") as source, db() as connection:
                 reader = csv.DictReader(source)
-                if not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames)) or not set(BATTLE_COLUMNS).issubset(reader.fieldnames):
+                if (not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames))
+                        or not set(mysql_sync.LEGACY_MATCH_COLUMNS).issubset(reader.fieldnames)):
                     raise HTTPException(422, "战局 CSV 表头不符合 WTStat all 导出格式。")
                 for row in reader:
                     line = reader.line_num
@@ -2287,7 +2336,7 @@ def import_battles_file(path: Path) -> dict:
                         raise HTTPException(422, f"CSV 第 {line} 行：模式无效。")
                     values = [sid]
                     for name in BATTLE_COLUMNS[1:]:
-                        raw = row[name].strip()
+                        raw = row.get(name, "").strip()
                         if name == "mode":
                             values.append(mode)
                         elif name == "start_utc":
@@ -2336,9 +2385,20 @@ def import_battles_file(path: Path) -> dict:
                         high = data[f"team{team}_br_max"]
                         if avg is not None and (low is None or not low <= avg <= high):
                             raise HTTPException(422, f"CSV 第 {line} 行：队伍平均组队权重无效。")
+                    for field in mysql_sync.MATCH_AVERAGE_COLUMNS:
+                        avg = data[field]
+                        if avg is not None and not 1 <= avg <= limit:
+                            raise HTTPException(422, f"CSV 第 {line} 行：{field} 超出模式权重范围。")
                     existing = connection.execute(
-                        f"SELECT {','.join(BATTLE_COLUMNS)} FROM battle.matches WHERE sid=?", (sid,)).fetchone()
+                        f"SELECT {','.join(mysql_sync.MATCH_AVERAGE_COLUMNS)} FROM battle.matches WHERE sid=?",
+                        (sid,)).fetchone()
                     if existing:
+                        missing = [field for field in mysql_sync.MATCH_AVERAGE_COLUMNS
+                                   if existing[field] is None and data[field] is not None]
+                        if missing:
+                            assignments = ",".join(f"{field}=?" for field in missing)
+                            connection.execute(f"UPDATE battle.matches SET {assignments} WHERE sid=?",
+                                               (*(data[field] for field in missing), sid))
                         skipped += 1
                         continue
                     save_battle(connection, tuple(data[key] for key in BATTLE_COLUMNS), only_missing=True)

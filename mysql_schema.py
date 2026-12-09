@@ -17,7 +17,9 @@ SCHEMA = (
       `team1_br_min` DOUBLE, `team1_br_max` DOUBLE,
       `team1_average_squad_br` DOUBLE,
       `team2_br_min` DOUBLE, `team2_br_max` DOUBLE,
-      `team2_average_squad_br` DOUBLE
+      `team2_average_squad_br` DOUBLE,
+      `match_average_player_br` DOUBLE, `team1_average_player_br` DOUBLE,
+      `team2_average_player_br` DOUBLE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
     """CREATE TABLE IF NOT EXISTS `samples` (
       `sid` VARCHAR(16) NOT NULL, `uid` VARCHAR(64) NOT NULL,

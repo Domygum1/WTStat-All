@@ -335,11 +335,14 @@ red_only = server.team_br_summary([{**real[0], "team": 2}], "air", match_br)
 assert red_only["1"] == {"min": 2.7, "max": 2.7,
                           "average_squad_br": 2.7}
 assert server.battle_values("f", None, None, "air", 2, 0, 0, match_br,
-                            json.dumps(one_human_team))[7:] == (
+                            json.dumps(one_human_team))[7:15] == (
                                 2.7, 2.7, 2.7, 2.7, 2.7, 2.7, 2.7, 2.7)
 assert server.battle_values("f", None, None, "air", 2, 0, 0, None,
                             json.dumps(server.team_br_summary(real, "air")))[7:9] == (None, None)
 assert server.team_br_summary([], "air", 2.7) == {"1": None, "2": None}
+assert server.player_br_averages([(1, 2.7), (1, None), (2, 2.3)], "air") == (None, None, 2.3)
+assert server.player_br_averages([(1, 2.7), (None, 2.3)], "air") == (2.5, None, None)
+assert server.player_br_averages([(1, 2.7)], "air") == (2.7, 2.7, None)
 other_human = {**human, "uid": "4", "team": 2, "squad_id": None,
                "auto_squad": True}
 both, both_br = server.rated_real_players({
@@ -693,8 +696,11 @@ with patch.object(server, "process_replay") as process:
     server.process_page(official_items)
     assert process.call_count == 4
 new_sid = "abababababababac"
+lower_squad_member = {**human, "uid": "5", "configured": [{"code": "a-20g", "mrank": 2}]}
 with patch.object(server, "download_last_part", return_value=Path("ignored.wrpl")), \
-     patch.object(server, "parse_with_lineup_fallback", return_value={"players": [human, other_human]}):
+     patch.object(server, "parse_with_lineup_fallback", side_effect=[
+         {"players": [human, lower_squad_member, other_human, bot, unspawned]},
+         {"players": [human, other_human]}]):
     server.process_replay({**bot_only_item, "sessionIdHex": new_sid})
     short_sid = "be95b0800065709"
     server.process_replay({**bot_only_item, "sessionIdHex": short_sid})
@@ -743,6 +749,10 @@ with server.db() as connection:
     exported_battle = next(row for row in server.battle_csv_rows(connection)
                            if row[0] == new_sid)
     assert exported_battle[server.BATTLE_COLUMNS.index("match_br_max")] == 2.7
+    # Both members of team 1 are in one squad, but the individual BRs are 2.7 and 1.7.
+    assert exported_battle[-3:] == (71 / 30, 2.2, 2.7)
+    assert connection.execute("SELECT squad_br FROM samples WHERE sid=? AND uid='5'",
+                              (new_sid,)).fetchone()[0] == 2.7
     connection.execute("INSERT INTO replays(sid,mode,group_name,status,processed_at) "
                        "VALUES('abababababababad','realistic','air','done',0)")
     connection.execute("DELETE FROM settings WHERE key='sid_width_rescan_v1'")
@@ -793,7 +803,7 @@ with server.db() as connection:
         assert tuple(battle) == (br, br), (sid, tuple(battle))
 
 with Path("battles.csv").open("w", newline="", encoding="utf-8") as file:
-    writer = csv.DictWriter(file, fieldnames=server.BATTLE_COLUMNS)
+    writer = csv.DictWriter(file, fieldnames=server.mysql_sync.LEGACY_MATCH_COLUMNS)
     writer.writeheader()
     writer.writerow({"sid": "feed4", "mode": "ground", "match_br_min": 14.7, "match_br_max": 15.7})
 assert server.import_battles_file(Path("battles.csv"))["imported_battles"] == 1
@@ -807,6 +817,25 @@ with server.db() as connection:
     assert tuple(connection.execute("SELECT match_br,br_ceiling_tick FROM replays WHERE sid='feed4'").fetchone()) == (None, 140)
     assert tuple(connection.execute("SELECT squad_br,match_br FROM samples WHERE sid='feed4'").fetchone()) == (None, None)
     assert connection.execute("SELECT match_br_max FROM battle.matches WHERE sid='feed4'").fetchone()[0] is None
+
+with Path("battles.csv").open("w", newline="", encoding="utf-8") as file:
+    writer = csv.DictWriter(file, fieldnames=server.BATTLE_COLUMNS)
+    writer.writeheader()
+    writer.writerow({"sid": "feed4", "mode": "ground", "match_average_player_br": 12.75,
+                     "team1_average_player_br": 12.5, "team2_average_player_br": 13.0})
+    for sid, started, n, mean in (("feed5", "22:30", 20, 12.1), ("feed6", "09:00", 10, 12.5),
+                                  ("feed7", "00:30", 5, None)):
+        writer.writerow({"sid": sid, "mode": "ground", "start_utc": f"2026-10-13T{started}:00Z",
+                         "player_count": n, "match_br_max": 13.0, "match_average_player_br": mean})
+result = server.import_battles_file(Path("battles.csv"))
+assert (result["imported_battles"], result["skipped_battles"]) == (3, 1)
+with server.db() as connection:
+    row = connection.execute("SELECT match_average_player_br,team1_average_player_br,"
+                             "team2_average_player_br FROM battle.matches WHERE sid='feed4'").fetchone()
+    assert tuple(row) == (12.75, 12.5, 13.0)
+assert server.match_average_br("ground")["items"] == [{"weight": 13.0, "average": 12.3, "matches": 2}]
+assert server.match_average_br("ground", 22*60, 2*60)["items"] == [
+    {"weight": 13.0, "average": 12.1, "matches": 1}]
 """
             environment = os.environ.copy()
             environment.pop("PYTHONPATH", None)
