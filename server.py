@@ -11,7 +11,7 @@ import threading
 import time
 import tempfile
 import zipfile
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -51,6 +51,8 @@ PAGE_SIZE = 30
 PENDING_RETRY_BATCH = 3
 LINEUP_REPAIR_BATCH = 2
 MAINTENANCE_INTERVAL_SECONDS = 60
+FORBIDDEN_COOLDOWN_SECONDS = 300
+FORBIDDEN_LIST_RETRY_SECONDS = 30
 MAX_PART_BYTES = 100_000_000
 MAX_IMPORT_BYTES = 300_000_000
 CLEAR_DATA_PENDING = "clear_data_pending_v1"
@@ -67,6 +69,7 @@ stop_event = threading.Event()
 active_sids: set[str] = set()
 worker_thread: threading.Thread | None = None
 next_maintenance_at = 0.0
+forbidden_cooldown_until = 0.0
 runtime = {"running": False, "stopping": False, "page": 1,
            "processed": 0, "errors": 0, "pending": 0, "samples": 0, "revision": 0,
            "last_error": None, "last_notice": None, "stop_reason": None,
@@ -100,6 +103,18 @@ def stop_for_rate_limit() -> None:
         runtime["stop_reason"] = "rate_limit"
         runtime["last_error"] = ("Gaijin 返回 429（请求过于频繁），采集已停止；"
                                  "请稍后重试，必要时调低“同时下载”。")
+
+
+def slow_downloads_after_403() -> None:
+    global forbidden_cooldown_until
+    with guard:
+        forbidden_cooldown_until = time.monotonic() + FORBIDDEN_COOLDOWN_SECONDS
+
+
+def download_limits(configured: int) -> tuple[int, int]:
+    with guard:
+        remaining = max(0, math.ceil(forbidden_cooldown_until - time.monotonic()))
+    return (max(1, configured // 2) if remaining else configured), remaining
 
 
 def setting(key: str, default: int) -> int:
@@ -221,7 +236,7 @@ def init_db() -> None:
             connection.execute("INSERT INTO settings VALUES('keep_files_default_100','1')")
         connection.execute(
             "UPDATE replays SET status='pending' WHERE status='error' AND ("
-            "error IN ('结算段 HTTP 404', '结算段未包含玩家数据') OR "
+            "error IN ('结算段 HTTP 403', '结算段 HTTP 404', '结算段未包含玩家数据') OR "
             "error LIKE 'ReadTimeout:%' OR error LIKE 'ConnectTimeout:%' OR "
             "error LIKE 'ConnectionError:%' OR error LIKE 'ChunkedEncodingError:%' OR "
             "error LIKE '请求超时或网络错误：%')")
@@ -680,7 +695,7 @@ def fetch_page(page: int) -> dict:
         response = wt.request("https://warthunder.com/en/api/replay", auth=True,
                               method="POST", payload=payload)
         try:
-            if response.status_code in (401, 403):
+            if response.status_code == 401:
                 login_error = ("identity_sid 登录状态可能已失效（官网返回 "
                                f"HTTP {response.status_code}）；请重新登录官网并更新 config.local.json。")
             elif response.status_code != 200:
@@ -704,6 +719,33 @@ def fetch_page(page: int) -> dict:
         else:
             raise HTTPException(401, login_error)
     raise HTTPException(401, "网站登录仍未生效。请运行 python gaijin_login.py 完成人工验证。")
+
+
+def fetch_scan_page(page: int) -> dict | None:
+    """Keep the scan on a forbidden listing page until a paced retry succeeds."""
+    delay = FORBIDDEN_LIST_RETRY_SECONDS
+    tried_login_refresh = False
+    while not stop_event.is_set():
+        try:
+            return fetch_page(page)
+        except HTTPException as error:
+            if error.status_code != 403:
+                raise
+        slow_downloads_after_403()
+        with guard:
+            runtime["phase"] = f"官网列表返回 403，{delay} 秒后重试第 {page} 页"
+        if stop_event.wait(delay):
+            break
+        if not tried_login_refresh and gaijin_login.configured():
+            tried_login_refresh = True
+            try:
+                wt.refresh_site_login(force=True)
+            except HTTPException as error:
+                if error.status_code != 401:
+                    raise
+                # A 403 can be temporary even when refreshing the cookie fails.
+        delay = min(delay * 2, FORBIDDEN_COOLDOWN_SECONDS)
+    return None
 
 
 def download_last_part(sid: str, part: int) -> Path:
@@ -759,7 +801,7 @@ def parse_with_lineup_fallback(sid: str, last_part: int, final_path: Path) -> di
             data = wt.parse_replay(sid, [early_path, final_path],
                                    include_log=False, persist=False)
         except HTTPException as error:
-            if error.status_code == 429:
+            if error.status_code in (403, 429):
                 raise
             incomplete = True
     if missing_active_lineups(data.get("players") or []):
@@ -771,7 +813,7 @@ def parse_with_lineup_fallback(sid: str, last_part: int, final_path: Path) -> di
             try:
                 parts.append(download_last_part(sid, part))
             except HTTPException as error:
-                if error.status_code == 429:
+                if error.status_code in (403, 429):
                     raise
                 incomplete = True
                 # A missing intermediate segment does not hide later snapshots.
@@ -866,7 +908,7 @@ def record_error(sid: str, item: dict, error: str, *, pending: bool = False) -> 
             runtime["pending"] += 1
         elif new_status == "error" and old_status == "pending":
             runtime["pending"] = max(0, runtime["pending"] - 1)
-        if pending and error.startswith(NETWORK_RETRY_PREFIX):
+        if pending and (error == "结算段 HTTP 403" or error.startswith(NETWORK_RETRY_PREFIX)):
             runtime["last_notice"] = f"{sid}: {error}"
         elif not pending and not stop_event.is_set():
             runtime["last_error"] = f"{sid}: {error}"
@@ -1053,6 +1095,9 @@ def process_replay(item: dict) -> None:
     except HTTPException as error:
         if error.status_code == 429:
             stop_for_rate_limit()
+        elif error.status_code == 403:
+            slow_downloads_after_403()
+            record_error(sid, item, str(error.detail), pending=True)
         elif error.status_code == 404:
             record_error(sid, item, "结算段暂不可用 (HTTP 404)，稍后重试", pending=True)
         elif error.detail == NO_PLAYERS:
@@ -1083,16 +1128,23 @@ def process_page(items: list[dict]) -> None:
                   and item.get("gameMode") == "realistic" and item.get("isCompleted") is not False]
     concurrency = setting("concurrency", 2)
     iterator = iter(candidates)
+    retries = deque()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         futures = {}
-        def submit(item: dict) -> None:
-            futures[pool.submit(process_replay, item)] = item
-        for _ in range(concurrency):
-            item = next(iterator, None)
-            if item is not None and not stop_event.is_set():
-                submit(item)
+
+        def fill_slots() -> None:
+            while not stop_event.is_set() and len(futures) < download_limits(concurrency)[0]:
+                item = retries.popleft() if retries else next(iterator, None)
+                if item is None:
+                    break
+                futures[pool.submit(process_replay, item)] = item
+
+        fill_slots()
         while futures:
-            finished, _ = wait(futures, return_when=FIRST_COMPLETED)
+            _, remaining = download_limits(concurrency)
+            timeout = remaining if remaining and len(futures) < concurrency else None
+            finished, _ = wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
+            locked_items = []
             for future in finished:
                 item = futures.pop(future)
                 try:
@@ -1100,15 +1152,13 @@ def process_page(items: list[dict]) -> None:
                 except sqlite3.OperationalError as error:
                     if not database_is_locked(error):
                         raise
-                    with guard:
-                        runtime["phase"] = "数据库暂时被占用，等待 5 秒后重试本局"
-                    if not stop_event.wait(5):
-                        submit(item)
-                    continue
-                if not stop_event.is_set():
-                    item = next(iterator, None)
-                    if item is not None:
-                        submit(item)
+                    locked_items.append(item)
+            if locked_items and not stop_event.is_set():
+                with guard:
+                    runtime["phase"] = "数据库暂时被占用，等待 5 秒后重试本局"
+                if not stop_event.wait(5):
+                    retries.extend(locked_items)
+            fill_slots()
 
 
 def retry_pending() -> None:
@@ -1210,11 +1260,15 @@ def repair_old_missing_lineups() -> None:
             if error.status_code == 429:
                 stop_for_rate_limit()
                 break
+            if error.status_code == 403:
+                slow_downloads_after_403()
             with db() as connection:
                 connection.execute(
                     "INSERT OR REPLACE INTO lineup_repair_attempts "
                     "(sid,checked_at,retryable) VALUES(?,?,1)",
                     (sid, time.time()))
+            if error.status_code == 403:
+                break
         except requests.RequestException:
             with db() as connection:
                 connection.execute(
@@ -1287,7 +1341,9 @@ def scan_pages() -> None:
     # Check the authenticated listing before any potentially slow backlog work.
     with guard:
         runtime["phase"] = "正在验证官网登录"
-    latest_listing = fetch_page(1)
+    latest_listing = fetch_scan_page(1)
+    if latest_listing is None:
+        return
     pages_since_head = 20 if setting("page", 1) > 1 else 0
     while not stop_event.is_set():
         # Limit backlog traffic independently of the current download concurrency.
@@ -1306,16 +1362,22 @@ def scan_pages() -> None:
         page = setting("page", 1)
         if page > 1 and pages_since_head >= 20:
             with guard:
-                runtime["phase"] = "正在处理最新战局"
-            listing = latest_listing if latest_listing is not None else fetch_page(1)
+                runtime["phase"] = "正在读取最新战局"
+            listing = latest_listing if latest_listing is not None else fetch_scan_page(1)
+            if listing is None:
+                return
             latest_listing = None
+            with guard:
+                runtime["phase"] = "正在处理最新战局"
             process_page(listing["items"])
             pages_since_head = 0
             if stop_event.is_set():
                 break
         with guard:
             runtime["phase"] = f"正在读取官网第 {page} 页"
-        listing = latest_listing if page == 1 and latest_listing is not None else fetch_page(page)
+        listing = latest_listing if page == 1 and latest_listing is not None else fetch_scan_page(page)
+        if listing is None:
+            return
         latest_listing = None
         with guard:
             runtime["page"] = page
@@ -1341,6 +1403,8 @@ def status_data() -> dict:
     snapshot["interval_rule"] = MATCH_INTERVAL_RULE
     snapshot["br_ceilings"] = {mode: tick / 10 for mode, tick in BR_CEILINGS.items()}
     snapshot["concurrency"] = setting("concurrency", 2)
+    snapshot["effective_concurrency"], snapshot["forbidden_cooldown_seconds"] = download_limits(
+        snapshot["concurrency"])
     snapshot["keep_files"] = setting("keep_files", 100)
     snapshot["capture_mode"] = capture_mode_setting()
     snapshot["saved_files"] = sum(1 for _ in CACHE.glob("*/*.wrpl"))

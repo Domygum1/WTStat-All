@@ -177,15 +177,15 @@ with patch.object(server.wt, "request", return_value=EmptyListing()):
         assert "config.local.json" in error.detail
     else:
         raise AssertionError("An expired login must not count as zero battles")
-class UnauthorizedListing(EmptyListing):
+class ForbiddenListing(EmptyListing):
     status_code = 403
-with patch.object(server.wt, "request", return_value=UnauthorizedListing()):
+with patch.object(server.wt, "request", return_value=ForbiddenListing()):
     try:
         server.fetch_page(1)
     except server.HTTPException as error:
-        assert error.status_code == 401 and "HTTP 403" in error.detail
+        assert error.status_code == 403 and "HTTP 403" in error.detail
     else:
-        raise AssertionError("An unauthorized replay listing must report a cookie error")
+        raise AssertionError("An HTTP 403 listing must retain its status for the scan retry")
 class ValidListing(EmptyListing):
     def json(self): return {"items": [{}], "total_count": 1}
 with patch.object(gaijin_login, "configured", return_value=True), \
@@ -195,11 +195,20 @@ with patch.object(gaijin_login, "configured", return_value=True), \
     login.assert_called_once_with(force=False)
     assert official.call_args.kwargs["cookies"] == {"identity_sid": "new"}
 with patch.object(gaijin_login, "configured", return_value=True), \
-     patch.object(server.wt, "request", side_effect=[UnauthorizedListing(), ValidListing()]) as official, \
-     patch.object(server.wt, "refresh_site_login", return_value="fresh") as login:
-    assert server.fetch_page(1)["total_count"] == 1
-    assert official.call_count == 2
+     patch.object(server.wt, "request", side_effect=[ForbiddenListing(), ForbiddenListing(), ValidListing()]) as official, \
+     patch.object(server.stop_event, "wait", return_value=False) as pause, \
+     patch.object(server.wt, "refresh_site_login", side_effect=server.HTTPException(401, "Cookie refresh failed")) as login:
+    assert server.fetch_scan_page(7)["total_count"] == 1
+    assert [call.kwargs["payload"]["page"] for call in official.call_args_list] == [7, 7, 7]
+    assert [call.args[0] for call in pause.call_args_list] == [30, 60]
     login.assert_called_once_with(force=True)
+    assert not server.stop_event.is_set()
+    assert server.download_limits(6)[0] == 3
+with patch.object(server, "fetch_page", side_effect=server.HTTPException(403, "forbidden")) as fetch, \
+     patch.object(server.stop_event, "wait", return_value=True):
+    assert server.fetch_scan_page(8) is None
+    fetch.assert_called_once_with(8)
+server.forbidden_cooldown_until = 0
 import builtins
 real_import = builtins.__import__
 def missing_playwright(name, *args, **kwargs):
@@ -233,6 +242,28 @@ assert server.status()["phase"] is None
 server.runtime["cookie_expired"] = False
 server.runtime["last_error"] = None
 server.runtime["stop_reason"] = None
+
+def finish_page_after_403(_items):
+    assert server.runtime["running"]
+    assert not server.runtime["cookie_expired"]
+    assert server.status()["effective_concurrency"] == 1
+    server.stop_event.set()
+
+with patch.object(server, "fetch_page", side_effect=[server.HTTPException(403, "forbidden"),
+                                                    {"items": [{}]}]) as fetch, \
+     patch.object(gaijin_login, "configured", return_value=False), \
+     patch.object(server, "retry_pending"), patch.object(server, "repair_old_missing_lineups"), \
+     patch.object(server, "process_page", side_effect=finish_page_after_403) as process, \
+     patch.object(server.stop_event, "wait", return_value=False) as pause:
+    server.runtime["running"] = True
+    server.scan_loop()
+    assert [call.args[0] for call in fetch.call_args_list] == [1, 1]
+    pause.assert_called_once_with(30)
+    process.assert_called_once()
+server.forbidden_cooldown_until = 0
+server.stop_event.clear()
+server.runtime["stop_reason"] = None
+
 with patch.object(server, "fetch_page", return_value={"items": [{}]}) as fetch, \
      patch.object(server, "retry_pending"), \
      patch.object(server, "repair_old_missing_lineups"), \
@@ -310,6 +341,42 @@ with patch.object(server, "process_replay", side_effect=[
      patch.object(server.stop_event, "wait", return_value=False):
     server.process_page([{"statisticGroup": "aircraft", "gameMode": "realistic"}])
     assert process.call_count == 2
+
+# A 403 received mid-page drains active slots, then restores capacity on the same page.
+queued = []
+sizes = []
+now = 1000.0
+
+class TestPool:
+    def __init__(self, max_workers):
+        assert max_workers == 4
+    def __enter__(self): return self
+    def __exit__(self, *exc): pass
+    def submit(self, func, item):
+        queued.append(item["id"])
+        return Mock()
+
+def finish_download(futures, *, timeout, return_when):
+    global now
+    sizes.append(len(futures))
+    if len(sizes) == 1:
+        server.slow_downloads_after_403()
+    if len(sizes) == 4:
+        assert timeout == server.FORBIDDEN_COOLDOWN_SECONDS
+        now += timeout
+        return set(), set(futures)
+    return {next(iter(futures))}, set()
+
+server.save_setting("concurrency", 4)
+with patch.object(server.time, "monotonic", side_effect=lambda: now), \
+     patch.object(server, "ThreadPoolExecutor", TestPool), patch.object(server, "wait", side_effect=finish_download):
+    server.process_page([{"id": i, "statisticGroup": "aircraft", "gameMode": "realistic"}
+                         for i in range(8)])
+    assert server.download_limits(4) == (4, 0)
+assert queued == list(range(8))
+assert sizes[:5] == [4, 3, 2, 2, 4]
+server.save_setting("concurrency", 2)
+server.forbidden_cooldown_until = 0
 server.runtime["phase"] = None
 assert server.is_real_player("123", "notrobot_1")
 assert not server.is_real_player("-12", "player")
@@ -376,6 +443,21 @@ bot_only_item = {"sessionIdHex": bot_only_sid, "partsCount": 1,
                  "gameMode": "realistic", "statisticGroup": "aircraft",
                  "missionName": "Bot-only battle"}
 processed_before = server.runtime["processed"]
+forbidden_sid = "eeeeeeeeeeeeeeea"
+with patch.object(server, "download_last_part", side_effect=server.HTTPException(403, "结算段 HTTP 403")):
+    server.process_replay({**bot_only_item, "sessionIdHex": forbidden_sid})
+assert not server.stop_event.is_set()
+assert server.status()["effective_concurrency"] == 1
+assert server.status()["forbidden_cooldown_seconds"] > 0
+with server.db() as connection:
+    assert tuple(connection.execute("SELECT status,error FROM replays WHERE sid=?",
+                                    (forbidden_sid,)).fetchone()) == ("pending", "结算段 HTTP 403")
+    connection.execute("UPDATE replays SET status='error' WHERE sid=?", (forbidden_sid,))
+server.init_db()
+with server.db() as connection:
+    assert connection.execute("SELECT status FROM replays WHERE sid=?",
+                              (forbidden_sid,)).fetchone()[0] == "pending"
+server.forbidden_cooldown_until = 0
 with patch.object(server, "download_last_part", return_value=Path("ignored.wrpl")) as download, \
      patch.object(server.wt, "parse_replay", return_value={"players": [bot]}):
     server.process_replay(bot_only_item)
