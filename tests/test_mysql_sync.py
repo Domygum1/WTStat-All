@@ -187,6 +187,24 @@ class MySQLSyncTest(unittest.TestCase):
         self.assertEqual(len(deletes), 3)
         self.assertTrue(all("IN (%s,%s)" in sql for sql in deletes))
 
+    def test_bulk_clear_queues_deletions_and_preserves_triggers(self):
+        mysql_sync.install_outbox(self.main, self.battle, self.config)
+        with mysql_sync._local_connection(self.main, self.battle) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO samples(sid,uid,mode) VALUES('abc','456','air')")
+            mysql_sync.clear_mirrored_tables(db)
+            for table in ("replays", "samples", "battle.matches"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+            self.assertEqual(len(mysql_sync._pending(db)), 1)
+        remote = FakeRemote()
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote), 1)
+        self.assertEqual(len(remote.statements), 3)
+        self.assertTrue(all(sql.startswith("DELETE") for sql, _ in remote.statements))
+        with mysql_sync._local_connection(self.main, self.battle) as db:
+            db.execute("INSERT INTO samples(sid,uid,mode) VALUES('abc','123','air')")
+            db.execute("DELETE FROM samples WHERE sid='abc'")
+            self.assertEqual(mysql_sync._pending(db), [("abc", 2, None)])
+
 
 if __name__ == "__main__":
     unittest.main()

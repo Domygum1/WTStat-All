@@ -52,6 +52,7 @@ LINEUP_REPAIR_BATCH = 2
 MAINTENANCE_INTERVAL_SECONDS = 60
 MAX_PART_BYTES = 100_000_000
 MAX_IMPORT_BYTES = 300_000_000
+CLEAR_DATA_PENDING = "clear_data_pending_v1"
 NO_PLAYERS = "结算段未包含玩家数据"
 NO_PARTICIPANTS = "结算段没有参战玩家"
 NETWORK_RETRY_PREFIX = "网络请求暂时失败："
@@ -68,7 +69,7 @@ next_maintenance_at = 0.0
 runtime = {"running": False, "stopping": False, "page": 1,
            "processed": 0, "errors": 0, "pending": 0, "samples": 0, "revision": 0,
            "last_error": None, "last_notice": None, "stop_reason": None,
-           "cookie_expired": False, "phase": None, "active": 0}
+           "cookie_expired": False, "phase": None, "active": 0, "clear_data": {}}
 
 
 @contextmanager
@@ -292,10 +293,6 @@ def remove_saved_bots() -> int:
     return excluded
 
 
-init_db()
-remove_saved_bots()
-
-
 def remove_unjoined_samples() -> int:
     """Discard known nonparticipants, even when the roster assigned them a team."""
     with db() as connection:
@@ -322,9 +319,6 @@ def remove_unjoined_samples() -> int:
     if unwanted:
         runtime["revision"] += 1
     return len(unwanted)
-
-
-remove_unjoined_samples()
 
 
 def possible_ticks(mode: str) -> list[int]:
@@ -541,9 +535,6 @@ def repair_missing_battle_ratings() -> dict[str, int]:
     return {"repaired": repaired, "unresolved": unresolved}
 
 
-repair_missing_battle_ratings()
-
-
 def fill_saved_bot_team_brs() -> int:
     """Fill old bot-only sides when saved human samples confirm the empty team."""
     filled = 0
@@ -587,9 +578,6 @@ def fill_saved_bot_team_brs() -> int:
     return filled
 
 
-fill_saved_bot_team_brs()
-
-
 def refresh_saved_match_intervals(*, once: bool = False) -> None:
     """Rebuild stored match minima from saved squads without changing player BRs."""
     with db() as connection:
@@ -609,9 +597,6 @@ def refresh_saved_match_intervals(*, once: bool = False) -> None:
             connection.execute(
                 "INSERT OR REPLACE INTO settings VALUES('bounded_match_intervals_v1','1')")
     runtime["revision"] += 1
-
-
-refresh_saved_match_intervals(once=True)
 
 
 def battle_api_row(row: sqlite3.Row) -> dict:
@@ -1306,6 +1291,14 @@ def status_data() -> dict:
     return snapshot
 
 
+def require_clear_finished() -> None:
+    clear = runtime["clear_data"]
+    if clear.get("state") == "running":
+        raise HTTPException(409, "正在清除采集数据，请等待完成。")
+    if clear.get("pending"):
+        raise HTTPException(409, "上次清除尚未完成，请先重试清除所有数据。")
+
+
 @app.on_event("startup")
 def start_mysql_sync() -> None:
     mysql_sync.start(ROOT, DB, BATTLE_DB)
@@ -1350,6 +1343,7 @@ def status():
 def control(payload: Control):
     global worker_thread
     with guard:
+        require_clear_finished()
         if payload.running:
             if not wt.cookie() and not gaijin_login.configured():
                 raise HTTPException(401, "需要 identity_sid；请配置 config.local.json 或自动登录。")
@@ -1378,6 +1372,7 @@ def control(payload: Control):
 @app.put("/api/settings")
 def update_settings(payload: Settings):
     with guard:
+        require_clear_finished()
         mode_changed = capture_mode_setting() != payload.capture_mode
         if mode_changed and (runtime["running"] or runtime["stopping"] or active_sids or
                              (worker_thread and worker_thread.is_alive())):
@@ -1388,7 +1383,7 @@ def update_settings(payload: Settings):
             save_setting("capture_mode", payload.capture_mode)
             save_setting("page", 1)
             runtime["page"] = 1
-    prune_files()
+        prune_files()
     return status_data()
 
 
@@ -1414,6 +1409,7 @@ def delete_samples_before(payload: DeleteBefore):
         raise HTTPException(422, "请提供带时区的时间，例如 2026-10-11T12:00:00Z。")
     cutoff = payload.before_utc.astimezone(timezone.utc).isoformat(timespec="seconds")
     with guard:
+        require_clear_finished()
         if runtime["running"] or runtime["stopping"] or active_sids or (worker_thread and worker_thread.is_alive()):
             raise HTTPException(409, "请先停止采集，并等待当前下载完成。")
         with db() as connection:
@@ -1440,20 +1436,59 @@ def delete_samples_before(payload: DeleteBefore):
             "remaining_samples": remaining, "status": status_data(), "span": sample_span_data()}
 
 
+def replay_files_to_clear() -> list[Path]:
+    # Only touch this program's own cache; never follow a redirected cache directory.
+    expected_cache = ROOT.resolve() / "cache" / "replays"
+    if CACHE.resolve() != expected_cache:
+        raise HTTPException(500, "Replay 缓存路径异常，已取消清除。")
+    files = list(CACHE.glob("*/*.wrpl")) + list(CACHE.glob("*/*.part"))
+    for path in files:
+        if path.is_symlink() or path.parent.is_symlink() or path.resolve().parent.parent != expected_cache:
+            raise HTTPException(500, "Replay 文件路径异常，已取消清除。")
+    return files
+
+
 @app.delete("/api/data")
 def clear_data():
     with guard:
+        previous = runtime["clear_data"]
+        if previous.get("state") == "running":
+            raise HTTPException(409, "正在清除采集数据，请等待完成。")
         if runtime["running"] or runtime["stopping"] or active_sids or (worker_thread and worker_thread.is_alive()):
             raise HTTPException(409, "请先停止采集，并等待当前下载完成。")
+        runtime["clear_data"] = {"state": "running"}
 
-        # Only touch this program's own cache; never follow a redirected cache directory.
-        expected_cache = ROOT.resolve() / "cache" / "replays"
-        if CACHE.resolve() != expected_cache:
-            raise HTTPException(500, "Replay 缓存路径异常，已取消清除。")
-        files = list(CACHE.glob("*/*.wrpl")) + list(CACHE.glob("*/*.part"))
-        for path in files:
-            if path.is_symlink() or path.parent.is_symlink() or path.resolve().parent.parent != expected_cache:
-                raise HTTPException(500, "Replay 文件路径异常，已取消清除。")
+    pending = bool(previous.get("pending"))
+    try:
+        with db() as connection:
+            recorded = connection.execute("SELECT value FROM settings WHERE key=?",
+                                          (CLEAR_DATA_PENDING,)).fetchone()
+            pending = recorded is not None
+            files = replay_files_to_clear()
+            if recorded:
+                counts = json.loads(recorded["value"])
+            else:
+                counts = {
+                    "deleted_replays": connection.execute("SELECT COUNT(*) FROM replays").fetchone()[0],
+                    "deleted_samples": connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0],
+                    "deleted_files": len(files),
+                }
+                connection.execute("INSERT INTO settings(key,value) VALUES(?,?)",
+                                   (CLEAR_DATA_PENDING, json.dumps(counts)))
+        pending = True
+
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            mysql_sync.clear_mirrored_tables(connection)
+            connection.execute("DELETE FROM histogram")
+            connection.execute("DELETE FROM lineup_repair_attempts")
+            connection.execute("UPDATE settings SET value='1' WHERE key='page'")
+        with guard:
+            runtime.update(page=1, processed=0, errors=0, pending=0, samples=0,
+                           last_error=None, last_notice=None, stop_reason=None,
+                           cookie_expired=False, phase=None, active=0)
+            runtime["revision"] += 1
+
         for path in files:
             path.unlink(missing_ok=True)
         for folder in {path.parent for path in files}:
@@ -1461,21 +1496,19 @@ def clear_data():
                 folder.rmdir()
             except OSError:
                 pass
-
+        # Keep the intent until both WAL databases and the cache are cleared.
+        # Repeating these steps after an interruption is safe.
         with db() as connection:
-            deleted_replays = connection.execute("SELECT COUNT(*) FROM replays").fetchone()[0]
-            deleted_samples = connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
-            for table in ("histogram", "samples", "replays",
-                          "lineup_repair_attempts"):
-                connection.execute(f"DELETE FROM {table}")
-            connection.execute("DELETE FROM battle.matches")
-            connection.execute("UPDATE settings SET value='1' WHERE key='page'")
-        runtime.update(page=1, processed=0, errors=0, pending=0, samples=0,
-                       last_error=None, last_notice=None, stop_reason=None,
-                       cookie_expired=False, phase=None, active=0)
-        runtime["revision"] += 1
-    return {"deleted_replays": deleted_replays, "deleted_samples": deleted_samples,
-            "deleted_files": len(files), "status": status_data()}
+            connection.execute("DELETE FROM settings WHERE key=?", (CLEAR_DATA_PENDING,))
+    except Exception as error:
+        detail = error.detail if isinstance(error, HTTPException) else f"清除数据失败（{error}）。"
+        with guard:
+            runtime["clear_data"] = {"state": "failed", "pending": pending, "error": detail}
+        raise HTTPException(500, detail) from error
+
+    with guard:
+        runtime["clear_data"] = {"state": "completed", **counts}
+    return {**counts, "status": status_data()}
 
 
 def weighted_summary(counts: Counter[int]) -> dict:
@@ -2030,6 +2063,7 @@ def import_csv_file(path: Path) -> dict:
         return json.dumps(parsed, ensure_ascii=False)
 
     with guard:
+        require_clear_finished()
         if runtime["running"] or runtime["stopping"] or active_sids or (worker_thread and worker_thread.is_alive()):
             raise HTTPException(409, "请先停止采集，并等待当前下载完成后再导入。")
         imported_replays = imported_samples = skipped_samples = 0
@@ -2186,6 +2220,7 @@ def import_csv_file(path: Path) -> dict:
 def import_battles_file(path: Path) -> dict:
     csv.field_size_limit(4_000_000)
     with guard:
+        require_clear_finished()
         if runtime["running"] or runtime["stopping"] or active_sids or (worker_thread and worker_thread.is_alive()):
             raise HTTPException(409, "请先停止采集，并等待当前下载完成后再导入。")
         added = skipped = 0
@@ -2284,6 +2319,7 @@ async def import_csv(request: Request):
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in ("text/csv", "application/csv"):
         raise HTTPException(415, "请选择 CSV 文件。")
     with guard:
+        require_clear_finished()
         if runtime["running"] or runtime["stopping"] or active_sids or (worker_thread and worker_thread.is_alive()):
             raise HTTPException(409, "请先停止采集，并等待当前下载完成后再导入。")
     path = None
@@ -2308,6 +2344,7 @@ async def import_battles_csv(request: Request):
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in ("text/csv", "application/csv"):
         raise HTTPException(415, "请选择 CSV 文件。")
     with guard:
+        require_clear_finished()
         if runtime["running"] or runtime["stopping"] or active_sids or (worker_thread and worker_thread.is_alive()):
             raise HTTPException(409, "请先停止采集，并等待当前下载完成后再导入。")
     path = None
@@ -2325,3 +2362,23 @@ async def import_battles_csv(request: Request):
     finally:
         if path is not None:
             path.unlink(missing_ok=True)
+
+
+def prepare_database() -> None:
+    init_db()
+    with db() as connection:
+        interrupted = connection.execute("SELECT 1 FROM settings WHERE key=?",
+                                         (CLEAR_DATA_PENDING,)).fetchone()
+    if interrupted:
+        try:
+            clear_data()
+        except HTTPException:
+            return  # The status endpoint exposes the failure and the page can retry.
+    remove_saved_bots()
+    remove_unjoined_samples()
+    repair_missing_battle_ratings()
+    fill_saved_bot_team_brs()
+    refresh_saved_match_intervals(once=True)
+
+
+prepare_database()

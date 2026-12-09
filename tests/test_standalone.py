@@ -25,6 +25,57 @@ RESOURCES = (
 
 
 class StandaloneTest(unittest.TestCase):
+    def test_clear_resumes_after_process_exits_during_delete(self):
+        work = ROOT / "work"
+        work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="wtstat-all-clear-", dir=work) as temporary:
+            isolated = Path(temporary)
+            for relative in RESOURCES:
+                target = isolated / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / relative, target)
+
+            interrupted = subprocess.run([sys.executable, "-c", """
+import os
+from unittest.mock import patch
+import server
+
+with server.db() as connection:
+    connection.execute("INSERT INTO replays(sid,status,processed_at) VALUES('abc','done',1)")
+    connection.execute("INSERT INTO samples(sid,uid,mode) VALUES('abc','123','air')")
+    connection.execute("INSERT INTO battle.matches(sid,mode) VALUES('abc','air')")
+server.save_setting('page', 37)
+server.save_setting('keep_files', 250)
+replay = server.CACHE / 'abc' / '0001.wrpl'
+replay.parent.mkdir()
+replay.write_bytes(b'test replay')
+
+def interrupt(connection):
+    connection.execute('DELETE FROM samples')
+    assert server.status()['clear_data']['state'] == 'running'
+    os._exit(23)
+
+with patch.object(server.mysql_sync, 'clear_mirrored_tables', interrupt):
+    server.clear_data()
+"""], cwd=isolated, text=True, capture_output=True, timeout=15)
+            self.assertEqual(interrupted.returncode, 23, interrupted.stderr)
+
+            restarted = subprocess.run([sys.executable, "-c", """
+import server
+
+status = server.status()
+assert (status['samples'], status['processed'], status['saved_files'], status['page']) == (0, 0, 0, 1)
+assert status['keep_files'] == 250
+assert status['clear_data'] == {'state': 'completed', 'deleted_replays': 1,
+                               'deleted_samples': 1, 'deleted_files': 1}
+with server.db() as connection:
+    for table in ('samples', 'replays', 'battle.matches'):
+        assert connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
+    assert not connection.execute('SELECT 1 FROM settings WHERE key=?',
+                                  (server.CLEAR_DATA_PENDING,)).fetchone()
+"""], cwd=isolated, text=True, capture_output=True, timeout=15)
+            self.assertEqual(restarted.returncode, 0, restarted.stderr)
+
     def test_isolated_import_and_endpoints(self):
         work = ROOT / "work"
         work.mkdir(exist_ok=True)

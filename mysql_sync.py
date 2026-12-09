@@ -93,6 +93,24 @@ def _trigger(connection: sqlite3.Connection, schema: str, table: str, event: str
         "SET generation=generation+1; END")
 
 
+def clear_mirrored_tables(connection: sqlite3.Connection) -> None:
+    """Queue each affected session without firing a trigger for every deleted row."""
+    for schema, table in (("main", "samples"), ("main", "replays"), ("battle", "matches")):
+        trigger = f"mysql_sync_{table}_delete"
+        has_trigger = connection.execute(
+            f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND name=?",
+            (trigger,)).fetchone()
+        if has_trigger:
+            connection.execute(
+                f"INSERT INTO {schema}.mysql_sync_outbox(sid,generation) "
+                f"SELECT sid,1 FROM {schema}.{table} GROUP BY sid "
+                "ON CONFLICT(sid) DO UPDATE SET generation=generation+1")
+            connection.execute(f"DROP TRIGGER {schema}.{trigger}")
+        connection.execute(f"DELETE FROM {schema}.{table}")
+        if has_trigger:
+            _trigger(connection, schema, table, "DELETE", trigger)
+
+
 def install_outbox(main_db: Path, battle_db: Path, config: dict) -> None:
     """Capture future changes and queue historical rows once per target."""
     target = f"{config['host']}:{config['port']}/{config['database']}:{config['user']}"
