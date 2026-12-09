@@ -1660,13 +1660,16 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
                        time_end: int = 1440, tz_offset: int = 0
                        ) -> tuple[dict[int, Counter[int]], dict[int, Counter[str]],
                                   dict[int, Counter[tuple[int | None, int]]],
-                                  dict[int, Counter[int]]]:
+                                  dict[int, Counter[int]], dict[int, float]]:
     """Count each squad once; recover complete legacy squads from member rows."""
     time_filter, time_params = time_window(time_start, time_end, tz_offset)
     time_clause = f" AND s.sid IN (SELECT sid FROM replays WHERE {time_filter})" if time_filter else ""
     known: dict[tuple[str, str], list] = {}
     legacy: Counter[tuple] = Counter()
     with db() as connection:
+        match_averages = dict(connection.execute(
+            "SELECT sid,match_average_player_br FROM battle.matches "
+            "WHERE mode=? AND match_average_player_br IS NOT NULL", (mode,)))
         # Aggregate while streaming rows: SQLite's GROUP BY over the computed
         # match BR can spill a large temporary B-tree onto a full disk.
         minima = {}
@@ -1720,6 +1723,7 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
     classified: dict[int, Counter[str]] = defaultdict(Counter)
     ranges: dict[int, Counter[tuple[int | None, int]]] = defaultdict(Counter)
     ceiling_usage: dict[int, Counter[int]] = defaultdict(Counter)
+    matches_by_weight: dict[int, set[str]] = defaultdict(set)
 
     def add(sid: str, signature: tuple, count: int) -> None:
         composition, squad_tick, match_tick = signature
@@ -1732,6 +1736,8 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
         if composition_filter is not None and composition != composition_filter:
             return
         grouped[squad_tick][match_tick] += count
+        if sid in match_averages:
+            matches_by_weight[squad_tick].add(sid)
         minimum_tick, ceiling_tick = minima.get(
             (sid, match_tick), (max(10, match_tick - 10), BR_CEILINGS[mode]))
         if minimum_tick is None or not max(10, match_tick - 10) <= minimum_tick <= match_tick:
@@ -1751,7 +1757,9 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
         size = len(signature[0])
         if size and members % size == 0:
             add(sid, signature, members // size)
-    return grouped, classified, ranges, ceiling_usage
+    average_by_weight = {weight: math.fsum(match_averages[sid] for sid in matches) / len(matches)
+                         for weight, matches in matches_by_weight.items()}
+    return grouped, classified, ranges, ceiling_usage, average_by_weight
 
 
 @app.get("/api/analytics")
@@ -1779,7 +1787,7 @@ def analytics(mode: str = Query("air", pattern="^(air|ground)$"),
     if country and (any(not value for value in choices[:count]) or any(choices[count:])):
         raise HTTPException(400, "请选齐指定数量的队友国家。")
     composition_filter = (tuple(sorted((country, *choices[:count]))) if country else None)
-    grouped, classified, ranges, ceiling_usage = party_distribution(
+    grouped, classified, ranges, ceiling_usage, average_by_weight = party_distribution(
         mode, composition_filter, count + 1 if count is not None else None,
         time_start, time_end, tz_offset)
     overview = []
@@ -1796,6 +1804,7 @@ def analytics(mode: str = Query("air", pattern="^(air|ground)$"),
                  "small_underdog_rate": bucket_counts["small_underdog"] / n if n else None,
                  "big_underdog_rate": bucket_counts["big_underdog"] / n if n else None}
         overview.append({"weight": group_tick / 10, **summary, **rates,
+                         "match_average_player_br": average_by_weight.get(group_tick),
                          "ceiling_ticks": sorted(ceiling_usage[group_tick])})
     chosen = next(row for row in overview if round(row["weight"] * 10) == tick)
     distribution = [{"min_br": low / 10 if low is not None else None,

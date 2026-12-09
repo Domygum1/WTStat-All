@@ -496,7 +496,7 @@ with server.db() as connection:
         [("bbbbbbbbbbbbbbbb", "201", "air", 2.7, 2.7, "solo:201"),
          ("cccccccccccccccc", "202", "air", 2.7, 2.7, "solo:202"),
          ("cccccccccccccccc", "203", "air", None, 2.7, "solo:203")])
-_, _, ranges, ceilings = server.party_distribution("air", None, None)
+_, _, ranges, _ceilings, _ = server.party_distribution("air", None, None)
 assert ranges[27][(27, 27)] == 2  # An unknown BR does not erase a known lower bound.
 
 bounded_sid = "9999999999999999"
@@ -514,7 +514,7 @@ server.refresh_saved_match_intervals()
 with server.db() as connection:
     assert connection.execute("SELECT match_br_min FROM battle.matches WHERE sid=?",
                               (bounded_sid,)).fetchone()[0] == 13.3
-_, _, ranges, _ = server.party_distribution("air", None, None)
+_, _, ranges, _, _ = server.party_distribution("air", None, None)
 assert ranges[133][(133, 140)] == 1
 assert ranges[120][(133, 140)] == 0  # Out-of-band player is ignored in analytics.
 with server.db() as connection:
@@ -536,7 +536,7 @@ with server.db() as connection:
         "VALUES(?,?,'ground',?,?, '[]',?)",
         [(mixed_match_sid, '911', 14.0, 14.0, 'solo:911'),
          (mixed_match_sid, '912', 14.0, 14.3, 'solo:912')])
-_, _, ground_ranges, _ = server.party_distribution('ground', None, None)
+_, _, ground_ranges, _, _ = server.party_distribution('ground', None, None)
 assert ground_ranges[140][(140, 140)] == 1
 assert not any(low is None for ranges in ground_ranges.values() for low, _ in ranges)
 
@@ -836,6 +836,22 @@ with server.db() as connection:
 assert server.match_average_br("ground")["items"] == [{"weight": 13.0, "average": 12.3, "matches": 2}]
 assert server.match_average_br("ground", 22*60, 2*60)["items"] == [
     {"weight": 13.0, "average": 12.1, "matches": 1}]
+
+with server.db() as connection:
+    connection.executemany(
+        "INSERT INTO samples(sid,uid,country,mode,squad_br,match_br,squad_countries,party_key) "
+        "VALUES(?,?,?,'ground',?,13.0,'[]',?)",
+        [(sid, uid, country, br, 'solo:'+uid) for sid, uid, country, br in (
+            ("feed5", "571", "美国", 12.3), ("feed5", "572", "美国", 12.3),
+            ("feed5", "573", "德国", 13.0), ("feed6", "574", "德国", 12.3),
+            ("feed7", "575", "美国", 12.3))])
+overview = server.analytics("ground", 12.3)
+assert overview["selected"]["sample_count"] == 4
+assert overview["selected"]["match_average_player_br"] == 12.3  # Two matches; the extra squad adds no weight.
+assert next(row for row in overview["overview"] if row["weight"] == 13.0)["match_average_player_br"] == 12.1
+assert server.analytics("ground", 12.3, country="德国", teammate_count="0")["selected"]["match_average_player_br"] == 12.5
+assert server.analytics("ground", 12.3, time_start=22*60, time_end=2*60)["selected"]["match_average_player_br"] == 12.1
+assert server.analytics("ground", 12.7)["selected"]["match_average_player_br"] is None
 """
             environment = os.environ.copy()
             environment.pop("PYTHONPATH", None)
