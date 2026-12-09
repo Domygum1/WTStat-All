@@ -24,6 +24,7 @@ PARSER = ROOT / "bin" / "wtstat_results.exe"
 VEHICLES = ROOT / "data" / "wiki_vehicles.csv"
 FILES = "https://wt-game-replays.warthunder.com"
 MAX_REPLAY_PARTS = 256
+REALISTIC_BR_CEILINGS = {"air": 150, "ground": 140}
 UA = "WTStat-All/1.0 (local replay sampler)"
 LOCK = threading.Lock()
 LAST_REQUEST = 0.0
@@ -225,6 +226,25 @@ def mrank_to_br(mrank: object) -> float | None:
     return (10 + 10 * (mrank // 3) + (0, 3, 7)[mrank % 3]) / 10
 
 
+def replay_vehicle_br(craft: dict, mode: str | None) -> float | None:
+    rank = craft.get("mrank")
+    ceiling = REALISTIC_BR_CEILINGS.get(mode)
+    if ceiling is None or type(rank) is not int or rank < 0:
+        return None
+    if rank <= (ceiling - 10) * 3 // 10:
+        return mrank_to_br(rank)
+
+    # A rank outside the live mode's range cannot describe the loadout's BR.
+    vehicle_info = wiki_catalog().get(str(craft.get("code") or "").casefold())
+    if vehicle_info is None:
+        return None
+    column = "br_rb"
+    if mode == "ground" and vehicle_info["category"] == "aviation":
+        column = "br_ground_rb"
+    br = vehicle_info[column]
+    return br if br is not None and 1 <= br <= ceiling / 10 else None
+
+
 def craft_vehicle(craft: dict) -> dict:
     item = vehicle(craft["name"])
     item["mrank"] = craft.get("mrank")
@@ -253,17 +273,20 @@ def has_participation_evidence(player: dict) -> bool:
 
 def add_battle_ratings(data: dict) -> dict:
     """Calculate lineup, match and non-automatic squad BR from local data."""
-    mode, group = data.get("game_mode"), data.get("battle_group")
+    group = data.get("battle_group")
+    mode = {"aircraft": "air", "tank": "ground"}.get(group, group)
     players = data.get("players") or []
     for player in players:
         configured = player.get("configured") or []
-        configured.sort(key=lambda item: (
+        rated = [(item, replay_vehicle_br(item, mode)) for item in configured]
+        rated.sort(key=lambda entry: (
             VEHICLE_CATEGORY_ORDER.get(
-                (wiki_catalog().get(str(item.get("code") or "").casefold()) or {}).get("category"), 4),
-            mrank_to_br(item.get("mrank")) is None,
-            -(mrank_to_br(item.get("mrank")) or 0),
+                (wiki_catalog().get(str(entry[0].get("code") or "").casefold()) or {}).get("category"), 4),
+            entry[1] is None,
+            -(entry[1] or 0),
         ))
-        ratings = [mrank_to_br(item.get("mrank")) for item in configured]
+        configured[:] = [item for item, _ in rated]
+        ratings = [br for _, br in rated]
         player["max_br"] = max(ratings) if ratings and all(value is not None for value in ratings) else None
     participants = [player for player in players if has_participation_evidence(player)]
     ratings = [player.get("max_br") for player in participants]

@@ -102,11 +102,18 @@ assert [replay_core.mrank_to_br(rank) for rank in (36, 38, 39)] == [13.0, 13.7, 
 assert replay_core.mrank_to_br(None) is None
 assert server.saved_lineup_br('[{"code":"f_2a_adtw","mrank":39}]', "air") == 14.0
 assert server.saved_lineup_br('[{"code":"f_2a_adtw"}]', "air") is None
-assert server.BR_CEILINGS == {"air": 200, "ground": 200}
+assert server.BR_CEILINGS == {"air": 150, "ground": 140}
 assert server.rating_tick(15.0, "air") == 150
 assert server.rating_tick(14.0, "ground") == 140
-assert server.possible_ticks("air")[-1] == 200
-assert server.possible_ticks("ground")[-1] == 200
+assert server.rating_tick(15.3, "air") is None
+assert server.rating_tick(14.3, "ground") is None
+assert server.possible_ticks("air")[-1] == 150
+assert server.possible_ticks("ground")[-1] == 140
+assert replay_core.replay_vehicle_br({"code": "su_30sm2", "mrank": 43}, "air") == 15.0
+assert replay_core.replay_vehicle_br({"code": "su_30sm2", "mrank": 43}, "ground") == 14.0
+assert replay_core.replay_vehicle_br({"code": "a-20g", "mrank": 43}, "ground") == 2.3
+assert replay_core.replay_vehicle_br({"code": "unknown_craft", "mrank": 42}, "air") == 15.0
+assert replay_core.replay_vehicle_br({"code": "unknown_craft", "mrank": 43}, "air") is None
 assert server.rate_bucket("air", 140, 150, 130) == "big_underdog"
 assert server.bounded_match_min("air", 14.0, [12.0, 13.3, 14.0]) == 13.3
 assert server.bounded_match_min("air", 14.0, [12.0, 13.0, 14.0]) == 13.0
@@ -123,6 +130,9 @@ player = {"uid": "1", "name": "test", "team": 1, "squad_id": None,
 data = {"game_mode": "realistic", "battle_group": "aircraft", "players": [player]}
 replay_core.add_battle_ratings(data)
 assert data["match_br"] == player["squad_br"] == 2.7
+excessive = {**player, "configured": [{"code": "a-20g", "mrank": 43}]}
+_, corrected_br = server.rated_real_players({**data, "battle_group": "tank", "players": [excessive]})
+assert corrected_br == excessive["squad_br"] == 2.3
 unjoined = {"uid": "2", "name": "unjoined", "team": 2, "squad_id": None,
             "auto_squad": True, "configured": [], "score": 0}
 participants, match_br = server.rated_real_players(
@@ -721,10 +731,10 @@ with server.db() as connection:
         (new_sid,)).fetchone()
     assert tuple(saved_country) == ("美国", "US", "United States")
     assert connection.execute("SELECT br_ceiling_tick FROM replays WHERE sid=?",
-                              (new_sid,)).fetchone()[0] == 200
+                              (new_sid,)).fetchone()[0] == 150
     exported = list(server.player_csv_rows(connection))
     assert "br_ceiling_tick" in exported[0]
-    assert all(row[exported[0].index("br_ceiling_tick")] == 200
+    assert all(row[exported[0].index("br_ceiling_tick")] == 150
                for row in exported[1:] if row[0] == new_sid)
     exported_player = next(row for row in exported[1:] if row[0] == new_sid)
     assert exported_player[exported[0].index("squad_br")] == 2.7
@@ -755,6 +765,48 @@ with patch.object(zipfile, "ZIP64_LIMIT", 128):
         players = archive.read(next(name for name in names if "players" in name))
         assert len(players) > 128 and b"session_id" in players
     Path(response.path).unlink()
+
+# Simulate reopening the databases left by a build that allowed BRs up to 20.0.
+with server.db() as connection:
+    connection.execute("DELETE FROM settings WHERE key='realistic_br_ceilings_v1'")
+    for sid, mode, br, code, rank in (
+        ("feed1", "air", 15.3, "su_30sm2", 43),
+        ("feed2", "ground", 15.7, "unknown_craft", 44),
+        ("feed3", "ground", 14.0, "su_30sm2", 39),
+    ):
+        connection.execute("INSERT INTO replays(sid,group_name,status,processed_at,match_br,br_ceiling_tick) "
+                           "VALUES(?,?,'done',0,?,200)", (sid, mode, br))
+        connection.execute("INSERT INTO samples(sid,uid,mode,squad_br,match_br,team,party_key,configured_vehicles) "
+                           "VALUES(?,'555',?,?,?,1,'solo:555',?)",
+                           (sid, mode, br, br, json.dumps([{"code": code, "mrank": rank}])))
+        connection.execute("INSERT INTO battle.matches(sid,mode,match_br_min,match_br_max,team1_br_min,team1_br_max) "
+                           "VALUES(?,?,?,?,?,?)", (sid, mode, br, br, br, br))
+server.prepare_database()
+with server.db() as connection:
+    for sid, br, ceiling in (("feed1", 15.0, 150), ("feed2", None, 140), ("feed3", 14.0, 140)):
+        replay = connection.execute("SELECT match_br,br_ceiling_tick FROM replays WHERE sid=?", (sid,)).fetchone()
+        assert tuple(replay) == (br, ceiling), (sid, tuple(replay))
+        sample = connection.execute("SELECT squad_br,match_br,configured_vehicles FROM samples WHERE sid=?", (sid,)).fetchone()
+        assert tuple(sample)[:2] == (br, br), (sid, tuple(sample))
+        assert "mrank" in sample["configured_vehicles"]
+        battle = connection.execute("SELECT match_br_max,team1_br_max FROM battle.matches WHERE sid=?", (sid,)).fetchone()
+        assert tuple(battle) == (br, br), (sid, tuple(battle))
+
+with Path("battles.csv").open("w", newline="", encoding="utf-8") as file:
+    writer = csv.DictWriter(file, fieldnames=server.BATTLE_COLUMNS)
+    writer.writeheader()
+    writer.writerow({"sid": "feed4", "mode": "ground", "match_br_min": 14.7, "match_br_max": 15.7})
+assert server.import_battles_file(Path("battles.csv"))["imported_battles"] == 1
+with path.open("w", newline="", encoding="utf-8") as file:
+    writer = csv.DictWriter(file, fieldnames=(*fields, "match_br", "br_ceiling_tick"))
+    writer.writeheader()
+    writer.writerow({"session_id": "feed4", "uid": "556", "mode": "ground", "squad_br": 15.7,
+                     "match_br": 15.7, "br_ceiling_tick": 200})
+assert server.import_csv_file(path)["imported_samples"] == 1
+with server.db() as connection:
+    assert tuple(connection.execute("SELECT match_br,br_ceiling_tick FROM replays WHERE sid='feed4'").fetchone()) == (None, 140)
+    assert tuple(connection.execute("SELECT squad_br,match_br FROM samples WHERE sid='feed4'").fetchone()) == (None, None)
+    assert connection.execute("SELECT match_br_max FROM battle.matches WHERE sid='feed4'").fetchone()[0] is None
 """
             environment = os.environ.copy()
             environment.pop("PYTHONPATH", None)

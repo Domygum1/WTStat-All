@@ -35,9 +35,7 @@ if not wt.PARSER.is_file():
     raise RuntimeError("缺少本目录 bin/wtstat_results.exe。")
 
 
-# This is a UI/filter limit, not a source of vehicle ratings. Rank data comes
-# only from each replay's crafts_info[].mrank.
-BR_CEILINGS = {"air": 200, "ground": 200}
+BR_CEILINGS = wt.REALISTIC_BR_CEILINGS
 MATCH_INTERVAL_RULE = "bounded-1.0-v1"
 DB = ROOT / "data" / "wtstat_all.sqlite3"
 BATTLE_DB = ROOT / "data" / "battles.sqlite3"
@@ -402,10 +400,14 @@ def decoded_team_br(value: str | None) -> tuple[dict, list[float] | None]:
     return teams, None
 
 
+BATTLE_BR_FIELDS = {
+    "match": ("match_br_min", "match_br_max"),
+    "team1": ("team1_br_min", "team1_br_max", "team1_average_squad_br"),
+    "team2": ("team2_br_min", "team2_br_max", "team2_average_squad_br"),
+}
 BATTLE_COLUMNS = ("sid", "start_utc", "map", "mode", "player_count", "last_part",
-                  "processed_at", "match_br_min", "match_br_max", "team1_br_min",
-                  "team1_br_max", "team1_average_squad_br", "team2_br_min",
-                  "team2_br_max", "team2_average_squad_br")
+                  "processed_at", *BATTLE_BR_FIELDS["match"],
+                  *BATTLE_BR_FIELDS["team1"], *BATTLE_BR_FIELDS["team2"])
 
 
 def battle_values(sid: str, start: str | None, replay_map: str | None, mode: str,
@@ -436,14 +438,14 @@ def save_battle(connection: sqlite3.Connection, values: tuple, *, only_missing: 
 
 
 def saved_lineup_br(configured_json: str | None, mode: str) -> float | None:
-    """Recalculate one saved human lineup from replay mranks."""
+    """Recalculate one saved human lineup using the same rules as a new replay."""
     try:
         vehicles = json.loads(configured_json) if configured_json else None
     except (TypeError, ValueError):
         return None
     if not isinstance(vehicles, list) or not vehicles:
         return None
-    ratings = [wt.mrank_to_br(vehicle.get("mrank"))
+    ratings = [wt.replay_vehicle_br(vehicle, mode)
                if isinstance(vehicle, dict) else None for vehicle in vehicles]
     if any(rating_tick(br, mode) is None for br in ratings):
         return None
@@ -464,6 +466,41 @@ def saved_participation_evidence(row: sqlite3.Row) -> bool:
             return True
         return not isinstance(stats, dict) or wt.has_activity(stats)
     return False
+
+
+def remove_out_of_range_ratings() -> None:
+    """Clear impossible BRs so saved lineups can supply a valid replacement."""
+    migration = "realistic_br_ceilings_v1"
+    limits = {mode: tick / 10 for mode, tick in BR_CEILINGS.items()}
+    with db() as connection:
+        if connection.execute("SELECT 1 FROM settings WHERE key=?", (migration,)).fetchone():
+            return
+        # Scan the player table once, even when it contains millions of rows.
+        ceiling = "(CASE mode WHEN 'air' THEN :air WHEN 'ground' THEN :ground END)"
+        connection.execute(
+            f"UPDATE samples SET squad_br=CASE WHEN squad_br>{ceiling} THEN NULL ELSE squad_br END, "
+            f"match_br=CASE WHEN match_br>{ceiling} THEN NULL ELSE match_br END "
+            f"WHERE squad_br>{ceiling} OR match_br>{ceiling}", limits)
+        for mode, ceiling_tick in BR_CEILINGS.items():
+            limit = limits[mode]
+            connection.execute(
+                "UPDATE replays SET match_br=CASE WHEN match_br>? THEN NULL ELSE match_br END, "
+                "team_br_json=CASE WHEN match_br>? THEN NULL ELSE team_br_json END, "
+                "br_ceiling_tick=MIN(br_ceiling_tick,?) "
+                "WHERE group_name=? AND (match_br>? OR br_ceiling_tick>?)",
+                (limit, limit, ceiling_tick, mode, limit, ceiling_tick))
+            connection.execute(
+                "DELETE FROM lineup_repair_attempts WHERE sid IN (SELECT sid FROM battle.matches "
+                "WHERE mode=? AND (match_br_min>? OR match_br_max>?))", (mode, limit, limit))
+            for fields in BATTLE_BR_FIELDS.values():
+                assignments = ",".join(f"{field}=NULL" for field in fields)
+                invalid = " OR ".join(f"{field}>:limit" for field in fields)
+                connection.execute(f"UPDATE battle.matches SET {assignments} "
+                                   f"WHERE mode=:mode AND ({invalid})", {"mode": mode, "limit": limit})
+            connection.execute("DELETE FROM histogram WHERE mode=? AND (squad_tick>? OR match_tick>?)",
+                               (mode, ceiling_tick, ceiling_tick))
+    # If the process stops during a cross-database WAL commit, retry on startup.
+    save_setting(migration, 1)
 
 
 def repair_missing_battle_ratings() -> dict[str, int]:
@@ -2103,6 +2140,8 @@ def import_csv_file(path: Path) -> dict:
                                            "br_ceiling_tick", 10, 200)
                     if ceiling_tick is None:
                         ceiling_tick = 147 if mode == "air" else 130
+                    ceiling_tick = min(ceiling_tick, BR_CEILINGS[mode])
+                    mode_limit = BR_CEILINGS[mode] / 10
                     country = row["research_country"] or None
                     party_key = row["party_key"] or None
                     if any(value is not None and len(value) > limit for value, limit in
@@ -2112,6 +2151,11 @@ def import_csv_file(path: Path) -> dict:
                     match_br = number(row.get("match_br"), line, "match_br")
                     if match_br is None and battle:
                         match_br = battle["match_br_max"]
+                    if squad_br is not None and squad_br > mode_limit:
+                        squad_br = None
+                    invalid_match_br = match_br is not None and match_br > mode_limit
+                    if invalid_match_br:
+                        match_br = None
                     teammates = json_field(row["teammate_research_countries_json"], line, "队友国籍", list)
                     country_code, country_name = country_pair(country)
                     squad_codes, squad_names = squad_pairs(teammates)
@@ -2146,6 +2190,8 @@ def import_csv_file(path: Path) -> dict:
                     if processed_at is not None and processed_at < 0:
                         invalid(line, "replay_processed_at 无效。")
                     team_br_json = json_field(row.get("replay_team_br_json"), line, "双方权重", dict)
+                    if invalid_match_br:
+                        team_br_json = None
                     if battle is None and "mode" not in row:
                         invalid(line, "找不到对应战局；请先导入战局 CSV。")
                     metadata = (mode, start, replay_map, player_count, last_part,
@@ -2272,6 +2318,11 @@ def import_battles_file(path: Path) -> dict:
                                 raise HTTPException(422, f"CSV 第 {line} 行：{name} 无效。")
                             values.append(value)
                     data = dict(zip(BATTLE_COLUMNS, values))
+                    limit = BR_CEILINGS[mode] / 10
+                    for fields in BATTLE_BR_FIELDS.values():
+                        if any(data[field] is not None and data[field] > limit for field in fields):
+                            for field in fields:
+                                data[field] = None
                     for prefix in ("match", "team1", "team2"):
                         low = data[f"{prefix}_br_min"]
                         high = data[f"{prefix}_br_max"]
@@ -2290,7 +2341,7 @@ def import_battles_file(path: Path) -> dict:
                     if existing:
                         skipped += 1
                         continue
-                    save_battle(connection, tuple(values), only_missing=True)
+                    save_battle(connection, tuple(data[key] for key in BATTLE_COLUMNS), only_missing=True)
                     added += 1
                     connection.execute(
                         "INSERT INTO replays(sid,start_utc,map,mode,group_name,last_part,status,error,"
@@ -2376,6 +2427,7 @@ def prepare_database() -> None:
             return  # The status endpoint exposes the failure and the page can retry.
     remove_saved_bots()
     remove_unjoined_samples()
+    remove_out_of_range_ratings()
     repair_missing_battle_ratings()
     fill_saved_bot_team_brs()
     refresh_saved_match_intervals(once=True)
