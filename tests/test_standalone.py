@@ -964,6 +964,58 @@ with server.db() as connection:
     exported = list(server.player_csv_rows(connection))
     for sid, expected in expected_tiers.items():
         assert tuple(row[-1] for row in exported[1:] if row[0] == sid) == expected
+
+# Use the public production version to filter the actual scan before any download.
+class LauncherVersion:
+    status_code = 200
+    def __init__(self, text): self.text = text
+    def __enter__(self): return self
+    def __exit__(self, *exc): pass
+
+dev = {"sessionIdHex": "5970da8e0039779d", "gameVersion": "2.62.0.29", "version": 101429}
+live = {"sessionIdHex": "ea4", "gameVersion": "2.61.0.67", "version": 101429}
+older_live = {"sessionIdHex": "ea5", "gameVersion": "2.59.0.92"}
+unconfirmed_patch = {"sessionIdHex": "ea6", "gameVersion": "2.61.0.68"}
+missing_version = {"sessionIdHex": "ea7", "version": 101429}
+delivered = []
+
+def check_download_queue(items):
+    delivered.append(items)
+    if items:
+        server.stop_event.set()
+
+server.stop_event.clear()
+server.save_setting("page", 1)
+server.production_releases_valid_until = 0
+with patch.object(server.requests, "get", return_value=LauncherVersion(" 2.61.0.67 ")) as production, \
+     patch.object(server, "fetch_page", side_effect=[{"items": [dev]},
+                         {"items": [dev, live, older_live, unconfirmed_patch, missing_version]}]) as pages, \
+     patch.object(server, "retry_pending"), patch.object(server, "repair_old_missing_lineups"), \
+     patch.object(server, "process_page", side_effect=check_download_queue), \
+     patch.object(server.stop_event, "wait", return_value=False):
+    server.scan_pages()
+    assert delivered == [[], [live, older_live]]
+    assert [call.args[0] for call in pages.call_args_list] == [1, 2]
+    assert production.call_count == 1
+    assert production.call_args.kwargs["params"] == {"proj": "warthunder", "tag": ""}
+server.stop_event.clear()
+
+new_live = {"gameVersion": "2.63.0.13"}
+server.production_releases_valid_until = 0
+with patch.object(server.requests, "get", return_value=LauncherVersion("2.63.0.13")):
+    assert server.production_items([new_live, live, dev]) == [new_live, live]
+server.production_releases_cache = None
+with patch.object(server.requests, "get", return_value=LauncherVersion("2.65.0.12")):
+    assert server.production_items([new_live, live, dev]) == [new_live, live]
+server.production_releases_valid_until = 0
+with patch.object(server.requests, "get", return_value=LauncherVersion("NOITEM")), \
+     patch.object(server, "fetch_page", return_value={"items": [live, dev]}):
+    try:
+        server.fetch_scan_page(2)
+    except server.HTTPException as error:
+        assert error.status_code == 503
+    else:
+        raise AssertionError("The scan must wait when the production version cannot be confirmed")
 """
             environment = os.environ.copy()
             environment.pop("PYTHONPATH", None)

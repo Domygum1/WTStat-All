@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -53,6 +54,12 @@ LINEUP_REPAIR_BATCH = 2
 MAINTENANCE_INTERVAL_SECONDS = 60
 FORBIDDEN_COOLDOWN_SECONDS = 300
 FORBIDDEN_LIST_RETRY_SECONDS = 30
+PRODUCTION_VERSION_URL = "https://yupmaster.gaijinent.com/yuitem/get_version.php"
+PRODUCTION_VERSION_TTL = 120
+PRODUCTION_RELEASES_SETTING = "production_releases_v1"
+# These earlier branches have published live release notes. New branches are
+# admitted only after Gaijin's production launcher reports them.
+KNOWN_PRODUCTION_RELEASES = frozenset({"2.57", "2.59", "2.61"})
 MAX_PART_BYTES = 100_000_000
 MAX_IMPORT_BYTES = 300_000_000
 CLEAR_DATA_PENDING = "clear_data_pending_v1"
@@ -70,6 +77,8 @@ active_sids: set[str] = set()
 worker_thread: threading.Thread | None = None
 next_maintenance_at = 0.0
 forbidden_cooldown_until = 0.0
+production_releases_cache: tuple[frozenset[str], tuple[int, ...]] | None = None
+production_releases_valid_until = 0.0
 runtime = {"running": False, "stopping": False, "page": 1,
            "processed": 0, "errors": 0, "pending": 0, "samples": 0, "revision": 0,
            "last_error": None, "last_notice": None, "stop_reason": None,
@@ -686,6 +695,56 @@ def battle_api_row(row: sqlite3.Row) -> dict:
     return item
 
 
+def game_version(version: object) -> tuple[int, ...] | None:
+    if not isinstance(version, str):
+        return None
+    version = version.strip()
+    if not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){3}", version):
+        return None
+    return tuple(map(int, version.split(".")))
+
+
+def game_release(version: tuple[int, ...]) -> str:
+    return f"{version[0]}.{version[1]}"
+
+
+def production_releases() -> tuple[frozenset[str], tuple[int, ...]]:
+    global production_releases_cache, production_releases_valid_until
+    if production_releases_cache is not None and time.monotonic() < production_releases_valid_until:
+        return production_releases_cache
+    try:
+        with requests.get(PRODUCTION_VERSION_URL, params={"proj": "warthunder", "tag": ""},
+                          headers={"User-Agent": wt.UA}, timeout=(4, 6), allow_redirects=False) as response:
+            published = game_version(response.text) if response.status_code == 200 else None
+    except requests.RequestException:
+        published = None
+    if published is None:
+        raise HTTPException(503, "暂时无法从 Gaijin 启动器确认正式服版本，稍后重试。")
+    release = game_release(published)
+    with db() as connection:
+        row = connection.execute("SELECT value FROM settings WHERE key=?",
+                                 (PRODUCTION_RELEASES_SETTING,)).fetchone()
+        recorded = set(row["value"].split(",")) if row else set()
+        if release not in recorded and release not in KNOWN_PRODUCTION_RELEASES:
+            recorded.add(release)
+            connection.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               (PRODUCTION_RELEASES_SETTING, ",".join(sorted(recorded))))
+    production_releases_cache = KNOWN_PRODUCTION_RELEASES | recorded | {release}, published
+    production_releases_valid_until = time.monotonic() + PRODUCTION_VERSION_TTL
+    return production_releases_cache
+
+
+def production_items(items: list[dict]) -> list[dict]:
+    versioned = [(item, version) for item in items
+                 if (version := game_version(item.get("gameVersion"))) is not None]
+    if not versioned:
+        return []
+    allowed, published = production_releases()
+    return [item for item, version in versioned
+            if version <= published and game_release(version) in allowed]
+
+
 def fetch_page(page: int) -> dict:
     payload = {"gameMode": ["realistic"], "gameType": "randomBattle", "techType": "all",
                "findMissionValue": "", "findUserValue": "", "findUserType": "USERNAME",
@@ -727,10 +786,12 @@ def fetch_scan_page(page: int) -> dict | None:
     tried_login_refresh = False
     while not stop_event.is_set():
         try:
-            return fetch_page(page)
+            listing = fetch_page(page)
         except HTTPException as error:
             if error.status_code != 403:
                 raise
+        else:
+            return {**listing, "production_items": production_items(listing["items"])}
         slow_downloads_after_403()
         with guard:
             runtime["phase"] = f"官网列表返回 403，{delay} 秒后重试第 {page} 页"
@@ -1334,6 +1395,14 @@ def scan_loop() -> None:
             runtime["phase"] = None
 
 
+def process_listing(listing: dict, phase: str) -> None:
+    items = listing["production_items"]
+    excluded = len(listing["items"]) - len(items)
+    with guard:
+        runtime["phase"] = f"{phase}；跳过 {excluded} 场非正式服或版本未确认战局" if excluded else phase
+    process_page(items)
+
+
 def scan_pages() -> None:
     global next_maintenance_at
     if stop_event.is_set():
@@ -1367,9 +1436,7 @@ def scan_pages() -> None:
             if listing is None:
                 return
             latest_listing = None
-            with guard:
-                runtime["phase"] = "正在处理最新战局"
-            process_page(listing["items"])
+            process_listing(listing, "正在处理最新战局")
             pages_since_head = 0
             if stop_event.is_set():
                 break
@@ -1387,9 +1454,7 @@ def scan_pages() -> None:
                 runtime["phase"] = "官网当前无新战局，30 秒后重试"
             stop_event.wait(30)
             continue
-        with guard:
-            runtime["phase"] = f"正在处理第 {page} 页"
-        process_page(listing["items"])
+        process_listing(listing, f"正在处理第 {page} 页")
         if stop_event.is_set():
             break
         save_setting("page", page + 1)
