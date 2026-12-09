@@ -99,6 +99,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 assert replay_core.wiki_catalog()
+f15ex = replay_core.craft_vehicle({"name": "f_15ex", "mrank": 42})
+assert f15ex["name"] == "F-15EX"
+assert server.country_pair(server.player_country({"configured": [f15ex]})) == ("US", "United States")
 assert [replay_core.mrank_to_br(rank) for rank in (36, 38, 39)] == [13.0, 13.7, 14.0]
 assert replay_core.mrank_to_br(None) is None
 assert server.saved_lineup_br('[{"code":"f_2a_adtw","mrank":39}]', "air") == 14.0
