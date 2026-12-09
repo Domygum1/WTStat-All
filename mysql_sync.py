@@ -12,6 +12,8 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from battle_ratings import session_up_tiers
+
 
 REPLAY_COLUMNS = ("sid", "start_utc", "map", "mode", "group_name", "last_part",
                   "status", "error", "player_count", "match_br", "processed_at",
@@ -27,6 +29,7 @@ SAMPLE_COLUMNS = ("sid", "uid", "player_name", "country", "country_code",
                   "country_name", "squad_br", "match_br", "mode", "squad_countries",
                   "squad_country_codes", "squad_country_names", "party_key",
                   "configured_vehicles", "stats_json", "team")
+MYSQL_SAMPLE_COLUMNS = (*SAMPLE_COLUMNS, "up_tier")
 
 CONFIG_NAME = "mysql_sync.local.json"
 _state_lock = threading.Lock()
@@ -152,14 +155,20 @@ def _pending(connection: sqlite3.Connection, limit: int = 40) -> list[tuple[str,
 
 
 def _row(connection: sqlite3.Connection, table: str, columns: tuple[str, ...], sid: str):
-    item = connection.execute(
+    return connection.execute(
         f"SELECT {','.join(columns)} FROM {table} WHERE sid=?", (sid,)).fetchone()
-    return tuple(item) if item else None
 
 
-def _rows(connection: sqlite3.Connection, table: str, columns: tuple[str, ...], sid: str):
-    return [tuple(row) for row in connection.execute(
-        f"SELECT {','.join(columns)} FROM {table} WHERE sid=?", (sid,))]
+def _sample_rows(connection: sqlite3.Connection, sid: str, replay: sqlite3.Row | None,
+                 include_up_tier: bool) -> list[tuple]:
+    rows = connection.execute(
+        f"SELECT {','.join(SAMPLE_COLUMNS)} FROM samples WHERE sid=?", (sid,)).fetchall()
+    if not include_up_tier:
+        return [tuple(row) for row in rows]
+    tiers = session_up_tiers(
+        ((row["mode"], row["squad_br"], row["match_br"]) for row in rows),
+        replay["match_br"] if replay else None, replay["br_ceiling_tick"] if replay else None)
+    return [(*row, tier) for row, tier in zip(rows, tiers)]
 
 
 def _replace_remote_batch(cursor, table: str, columns: tuple[str, ...],
@@ -173,9 +182,11 @@ def _replace_remote_batch(cursor, table: str, columns: tuple[str, ...],
 
 
 def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40, *,
-               match_columns: tuple[str, ...] = MATCH_COLUMNS) -> int:
+               match_columns: tuple[str, ...] = MATCH_COLUMNS,
+               sample_columns: tuple[str, ...] = MYSQL_SAMPLE_COLUMNS) -> int:
     """Send many sessions per transaction, then acknowledge unchanged generations."""
     with _local_connection(main_db, battle_db) as local:
+        local.execute("BEGIN")
         batch = _pending(local, limit)
         if not batch:
             return 0
@@ -187,13 +198,13 @@ def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40, *,
             replay = _row(local, "replays", REPLAY_COLUMNS, sid)
             match = _row(local, "battle.matches", match_columns, sid)
             if replay:
-                replays.append(replay)
+                replays.append(tuple(replay))
             if match:
-                matches.append(match)
-            samples.extend(_rows(local, "samples", SAMPLE_COLUMNS, sid))
+                matches.append(tuple(match))
+            samples.extend(_sample_rows(local, sid, replay, "up_tier" in sample_columns))
     cursor = remote.cursor()
     try:
-        _replace_remote_batch(cursor, "samples", SAMPLE_COLUMNS, sids, samples)
+        _replace_remote_batch(cursor, "samples", sample_columns, sids, samples)
         _replace_remote_batch(cursor, "matches", match_columns, sids, matches)
         _replace_remote_batch(cursor, "replays", REPLAY_COLUMNS, sids, replays)
         remote.commit()
@@ -218,14 +229,37 @@ def _pending_count(main_db: Path, battle_db: Path) -> int:
                    for schema in ("main", "battle"))
 
 
-def remote_match_columns(remote) -> tuple[str, ...]:
+def _remote_columns(remote, table: str) -> set[str]:
     cursor = remote.cursor()
     try:
-        cursor.execute("SHOW COLUMNS FROM `matches`")
-        available = {row[0] for row in cursor.fetchall()}
+        cursor.execute(f"SHOW COLUMNS FROM `{table}`")
+        return {row[0] for row in cursor.fetchall()}
     finally:
         cursor.close()
+
+
+def remote_match_columns(remote) -> tuple[str, ...]:
+    available = _remote_columns(remote, "matches")
     return (*LEGACY_MATCH_COLUMNS, *(name for name in MATCH_AVERAGE_COLUMNS if name in available))
+
+
+def remote_sample_columns(remote) -> tuple[str, ...]:
+    return MYSQL_SAMPLE_COLUMNS if "up_tier" in _remote_columns(remote, "samples") else SAMPLE_COLUMNS
+
+
+def queue_up_tier_backfill(main_db: Path, battle_db: Path) -> None:
+    """Requeue rated sessions once per target after its new column is available."""
+    with _local_connection(main_db, battle_db) as local:
+        target = local.execute("SELECT value FROM settings WHERE key='mysql_sync_target_v1'").fetchone()
+        previous = local.execute("SELECT value FROM settings WHERE key='mysql_sync_up_tier_v1'").fetchone()
+        if target is None or (previous is not None and previous["value"] == target["value"]):
+            return
+        local.execute("INSERT OR IGNORE INTO mysql_sync_outbox(sid) "
+                      "SELECT s.sid FROM samples s WHERE s.squad_br IS NOT NULL AND "
+                      "(s.match_br IS NOT NULL OR EXISTS (SELECT 1 FROM replays r "
+                      "WHERE r.sid=s.sid AND r.match_br IS NOT NULL)) GROUP BY s.sid")
+        local.execute("INSERT INTO settings(key,value) VALUES('mysql_sync_up_tier_v1',?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (target["value"],))
 
 
 def _run(main_db: Path, battle_db: Path, config: dict) -> None:
@@ -240,9 +274,13 @@ def _run(main_db: Path, battle_db: Path, config: dict) -> None:
             remote = mysql.connector.connect(**config, connection_timeout=6,
                                              autocommit=False)
             match_columns = remote_match_columns(remote)
+            sample_columns = remote_sample_columns(remote)
+            if "up_tier" in sample_columns:
+                queue_up_tier_backfill(main_db, battle_db)
             _set_state(connected=True, last_error=None)
             while not _stop.is_set():
-                count = sync_batch(main_db, battle_db, remote, match_columns=match_columns)
+                count = sync_batch(main_db, battle_db, remote, match_columns=match_columns,
+                                   sample_columns=sample_columns)
                 _set_state(uploaded=status()["uploaded"] + count,
                            pending=_pending_count(main_db, battle_db))
                 if not count:

@@ -18,13 +18,14 @@ from pathlib import Path
 import requests
 from fastapi import HTTPException
 
+from battle_ratings import REALISTIC_BR_CEILINGS
+
 ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "config.local.json"
 PARSER = ROOT / "bin" / "wtstat_results.exe"
 VEHICLES = ROOT / "data" / "wiki_vehicles.csv"
 FILES = "https://wt-game-replays.warthunder.com"
 MAX_REPLAY_PARTS = 256
-REALISTIC_BR_CEILINGS = {"air": 150, "ground": 140}
 UA = "WTStat-All/1.0 (local replay sampler)"
 LOCK = threading.Lock()
 LAST_REQUEST = 0.0

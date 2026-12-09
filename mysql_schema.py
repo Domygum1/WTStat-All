@@ -29,6 +29,7 @@ SCHEMA = (
       `squad_countries` LONGTEXT, `squad_country_codes` LONGTEXT,
       `squad_country_names` LONGTEXT, `party_key` TEXT,
       `configured_vehicles` LONGTEXT, `stats_json` LONGTEXT, `team` INT,
+      `up_tier` TINYINT UNSIGNED,
       PRIMARY KEY (`sid`,`uid`), INDEX `samples_uid` (`uid`),
       INDEX `samples_filter` (`mode`,`squad_br`,`country`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",

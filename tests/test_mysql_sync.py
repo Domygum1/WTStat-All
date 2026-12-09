@@ -14,6 +14,7 @@ class FakeCursor:
         self.remote = remote
 
     def execute(self, sql, params=None):
+        self.sql = sql
         self.remote.statements.append((sql, params))
         if self.remote.fail:
             raise RuntimeError("remote unavailable")
@@ -22,19 +23,22 @@ class FakeCursor:
         self.remote.statements.append((sql, rows))
 
     def fetchall(self):
-        return [(name,) for name in self.remote.match_columns]
+        columns = self.remote.sample_columns if self.sql.endswith("`samples`") else self.remote.match_columns
+        return [(name,) for name in columns]
 
     def close(self):
         pass
 
 
 class FakeRemote:
-    def __init__(self, fail=False, match_columns=mysql_sync.MATCH_COLUMNS):
+    def __init__(self, fail=False, match_columns=mysql_sync.MATCH_COLUMNS,
+                 sample_columns=mysql_sync.MYSQL_SAMPLE_COLUMNS):
         self.statements = []
         self.commits = 0
         self.rollbacks = 0
         self.fail = fail
         self.match_columns = match_columns
+        self.sample_columns = sample_columns
 
     def cursor(self):
         return FakeCursor(self)
@@ -67,10 +71,11 @@ class MySQLSyncTest(unittest.TestCase):
         self.battle = self.root / "battle.sqlite3"
         with closing(sqlite3.connect(self.main)) as db:
             db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)")
+            types = {"match_br": "REAL", "squad_br": "REAL", "br_ceiling_tick": "INTEGER"}
             db.execute("CREATE TABLE replays(sid TEXT PRIMARY KEY," +
-                       ",".join(f"{name} TEXT" for name in mysql_sync.REPLAY_COLUMNS[1:]) + ")")
+                       ",".join(f"{name} {types.get(name, 'TEXT')}" for name in mysql_sync.REPLAY_COLUMNS[1:]) + ")")
             db.execute("CREATE TABLE samples(sid TEXT,uid TEXT," +
-                       ",".join(f"{name} TEXT" for name in mysql_sync.SAMPLE_COLUMNS[2:]) +
+                       ",".join(f"{name} {types.get(name, 'TEXT')}" for name in mysql_sync.SAMPLE_COLUMNS[2:]) +
                        ",PRIMARY KEY(sid,uid))")
             db.execute("INSERT INTO replays(sid,status,processed_at) VALUES('abc','done',1)")
             db.execute("INSERT INTO samples(sid,uid,mode) VALUES('abc','123','air')")
@@ -119,13 +124,39 @@ class MySQLSyncTest(unittest.TestCase):
                    for name in ("samples", "matches", "replays")
                    if sql.startswith(f"INSERT INTO `{name}`")}
         sample = inserts["samples"][0]
-        self.assertEqual(sample[mysql_sync.SAMPLE_COLUMNS.index("squad_br")], "14.0")
+        self.assertEqual(sample[mysql_sync.SAMPLE_COLUMNS.index("squad_br")], 14.0)
         self.assertEqual(json.loads(sample[mysql_sync.SAMPLE_COLUMNS.index(
             "configured_vehicles")])[0]["mrank"], 39)
         self.assertEqual(inserts["matches"][0][mysql_sync.MATCH_COLUMNS.index(
             "match_br_max")], "14.0")
         self.assertEqual(inserts["replays"][0][mysql_sync.REPLAY_COLUMNS.index(
-            "match_br")], "14.0")
+            "match_br")], 14.0)
+
+    def test_up_tier_after_remote_schema_upgrade(self):
+        with closing(sqlite3.connect(self.main)) as db:
+            db.execute("UPDATE replays SET match_br=15.0,br_ceiling_tick=150 WHERE sid='abc'")
+            db.execute("UPDATE samples SET squad_br=14.7 WHERE sid='abc' AND uid='123'")
+            db.executemany("INSERT INTO samples(sid,uid,mode,squad_br) VALUES('abc',?,'air',?)",
+                           [("124", 14.3), ("125", 13.7)])
+            db.commit()
+        mysql_sync.install_outbox(self.main, self.battle, self.config)
+        legacy = FakeRemote(sample_columns=mysql_sync.SAMPLE_COLUMNS)
+        columns = mysql_sync.remote_sample_columns(legacy)
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, legacy, sample_columns=columns), 1)
+        (sql, _), = [(sql, rows) for sql, rows in legacy.statements if sql.startswith("INSERT INTO `samples`")]
+        self.assertNotIn("`up_tier`", sql)
+        self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 0)
+
+        remote = FakeRemote()
+        columns = mysql_sync.remote_sample_columns(remote)
+        mysql_sync.queue_up_tier_backfill(self.main, self.battle)
+        self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 1)
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote, sample_columns=columns), 1)
+        (sql, rows), = [(sql, rows) for sql, rows in remote.statements if sql.startswith("INSERT INTO `samples`")]
+        self.assertIn("`up_tier`", sql)
+        self.assertEqual({row[1]: row[-1] for row in rows}, {"123": 2, "124": 3, "125": None})
+        mysql_sync.queue_up_tier_backfill(self.main, self.battle)
+        self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 0)
 
     def test_backfill_changes_and_acknowledgement(self):
         mysql_sync.install_outbox(self.main, self.battle, self.config)

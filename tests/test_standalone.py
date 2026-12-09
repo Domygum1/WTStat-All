@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RESOURCES = (
     "server.py",
+    "battle_ratings.py",
     "replay_core.py",
     "gaijin_login.py",
     "country_codes.py",
@@ -426,11 +427,12 @@ with server.db() as connection:
 with sqlite3.connect(":memory:") as connection:
     connection.execute("CREATE TABLE samples (sid TEXT,uid TEXT,player_name TEXT,"
                        "country TEXT,country_code TEXT,country_name TEXT,squad_br REAL,"
+                       "mode TEXT,match_br REAL,"
                        "squad_countries TEXT,squad_country_codes TEXT,"
                        "squad_country_names TEXT,party_key TEXT,"
                        "configured_vehicles TEXT,stats_json TEXT,team INTEGER)")
-    connection.execute("CREATE TABLE replays (sid TEXT PRIMARY KEY, br_ceiling_tick INTEGER)")
-    connection.execute("INSERT INTO replays VALUES('a',147)")
+    connection.execute("CREATE TABLE replays (sid TEXT PRIMARY KEY, br_ceiling_tick INTEGER,match_br REAL)")
+    connection.execute("INSERT INTO replays VALUES('a',147,NULL)")
     connection.executemany("INSERT INTO samples(sid,uid,player_name) VALUES(?,?,?)", [
         ("a", "123", "real_player"),
         ("a", "124", "notrobot_1"),
@@ -740,10 +742,12 @@ with server.db() as connection:
                               (new_sid,)).fetchone()[0] == 150
     exported = list(server.player_csv_rows(connection))
     assert "br_ceiling_tick" in exported[0]
+    assert exported[0][-1] == "up_tier"
     assert all(row[exported[0].index("br_ceiling_tick")] == 150
                for row in exported[1:] if row[0] == new_sid)
     exported_player = next(row for row in exported[1:] if row[0] == new_sid)
     assert exported_player[exported[0].index("squad_br")] == 2.7
+    assert exported_player[-1] == 0
     assert json.loads(exported_player[exported[0].index(
         "configured_vehicles_json")])[0]["mrank"] == 5
     exported_battle = next(row for row in server.battle_csv_rows(connection)
@@ -773,7 +777,7 @@ with patch.object(zipfile, "ZIP64_LIMIT", 128):
         names = archive.namelist()
         assert len(names) == 2
         players = archive.read(next(name for name in names if "players" in name))
-        assert len(players) > 128 and b"session_id" in players
+        assert len(players) > 128 and b"session_id" in players and b"up_tier" in players
     Path(response.path).unlink()
 
 # Simulate reopening the databases left by a build that allowed BRs up to 20.0.
@@ -858,6 +862,23 @@ assert filtered["match_average_br_difference"] == 0.2
 assert server.analytics("ground", 12.3, time_start=22*60, time_end=2*60)["selected"]["match_average_player_br"] == 12.1
 empty = server.analytics("ground", 12.7)["selected"]
 assert empty["match_average_player_br"] is None and empty["match_average_br_difference"] is None
+
+with server.db() as connection:
+    connection.executemany(
+        "INSERT INTO replays(sid,group_name,status,processed_at,match_br,br_ceiling_tick) "
+        "VALUES(?,'air','done',0,?,?)", [("ea1", 6.0, 150), ("ea2", 15.0, 150), ("ea3", 14.7, 147)])
+    expected_tiers = {
+        "ea1": (0, 1, 2, 3, None, None),
+        "ea2": (1, 2, 3, None),
+        "ea3": (1, 2, 3),
+    }
+    for sid, brs in (("ea1", (6.0, 5.7, 5.3, 5.0, 4.7, None)),
+                     ("ea2", (15.0, 14.7, 14.3, 13.7)), ("ea3", (14.7, 14.3, 14.0))):
+        connection.executemany("INSERT INTO samples(sid,uid,mode,squad_br) VALUES(?,?,'air',?)",
+                               ((sid, str(uid), br) for uid, br in enumerate(brs, 1)))
+    exported = list(server.player_csv_rows(connection))
+    for sid, expected in expected_tiers.items():
+        assert tuple(row[-1] for row in exported[1:] if row[0] == sid) == expected
 """
             environment = os.environ.copy()
             environment.pop("PYTHONPATH", None)

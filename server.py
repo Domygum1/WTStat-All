@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 
 import requests
@@ -28,6 +29,7 @@ ROOT = Path(__file__).resolve().parent
 import replay_core as wt
 import gaijin_login
 import mysql_sync
+from battle_ratings import match_floor, rate_bucket, rating_tick, session_up_tiers
 from country_codes import country_pair, migrate_samples, squad_pairs
 
 if not wt.wiki_catalog():
@@ -233,25 +235,13 @@ def init_db() -> None:
     runtime["page"] = setting("page", 1)
 
 
-def rating_tick(value, mode: str) -> int | None:
-    if not isinstance(value, (int, float)) or not math.isfinite(value):
-        return None
-    tick = round(value * 10)
-    limit = BR_CEILINGS.get(mode)
-    if limit is None:
-        return None
-    if abs(value * 10 - tick) > 0.001 or not 10 <= tick <= limit or tick % 10 not in (0, 3, 7):
-        return None
-    return tick
-
-
 def bounded_match_min(mode: str, match_br: float | None,
                       squad_brs) -> float | None:
     """Find the lowest known squad BR within 1.0 of the match maximum."""
     high = rating_tick(match_br, mode)
     if high is None:
         return None
-    floor = max(10, high - 10)
+    floor = match_floor(high)
     candidates = [tick for value in squad_brs
                   if (tick := rating_tick(value, mode)) is not None
                   and floor <= tick <= high]
@@ -1607,25 +1597,6 @@ def weighted_summary(counts: Counter[int]) -> dict:
             "min": expanded[0][0] / 10, "max": expanded[-1][0] / 10}
 
 
-def rate_bucket(mode: str, squad_tick: int, match_tick: int,
-                minimum_tick: int | None, ceiling_tick: int | None = None) -> str | None:
-    # Near the BR ceiling, the maximum alone cannot describe the lobby's range.
-    # Compare these squads with the lowest effective squad BR in their match.
-    ceiling = ceiling_tick or BR_CEILINGS[mode]
-    ceiling_group = ceiling - squad_tick < 10
-    if ceiling_group:
-        if minimum_tick is None:
-            return None
-        gap = squad_tick - minimum_tick
-        buckets = {0: "big_underdog", 3: "small_underdog", 4: "small_underdog",
-                   6: "small_leader", 7: "small_leader"}
-        return "big_leader" if gap >= 10 else buckets.get(gap)
-    gap = match_tick - squad_tick
-    buckets = {0: "big_leader", 3: "small_leader", 4: "small_leader",
-               6: "small_underdog", 7: "small_underdog", 10: "big_underdog"}
-    return buckets.get(gap)
-
-
 def time_window(time_start: int, time_end: int, tz_offset: int) -> tuple[str, tuple]:
     if not (0 <= time_start < 1440 and 0 < time_end <= 1440 and
             time_start % 30 == time_end % 30 == 0 and time_start != time_end and
@@ -1684,7 +1655,7 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
             if high is not None:
                 key = (row["sid"], high)
                 low = rating_tick(row["squad_br"], mode)
-                if low is None or not max(10, high - 10) <= low <= high:
+                if low is None or not match_floor(high) <= low <= high:
                     low = None
                 previous_low, previous_ceiling = minima.get(key, (None, None))
                 if low is not None and (previous_low is None or low < previous_low):
@@ -1715,7 +1686,7 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
             else:
                 legacy[(row["sid"], signature)] += 1
 
-    minima = {key: (low if low is not None else max(10, key[1] - 10),
+    minima = {key: (low if low is not None else match_floor(key[1]),
                     ceiling or BR_CEILINGS[mode])
               for key, (low, ceiling) in minima.items()}
 
@@ -1729,7 +1700,8 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
         composition, squad_tick, match_tick = signature
         if squad_tick is None or match_tick is None:
             return
-        if not max(10, match_tick - 10) <= squad_tick <= match_tick:
+        floor = match_floor(match_tick)
+        if not floor <= squad_tick <= match_tick:
             return
         if party_size is not None and len(composition) != party_size:
             return
@@ -1739,9 +1711,9 @@ def party_distribution(mode: str, composition_filter: tuple[str, ...] | None,
         if sid in match_averages:
             matches_by_weight[squad_tick].add(sid)
         minimum_tick, ceiling_tick = minima.get(
-            (sid, match_tick), (max(10, match_tick - 10), BR_CEILINGS[mode]))
-        if minimum_tick is None or not max(10, match_tick - 10) <= minimum_tick <= match_tick:
-            minimum_tick = max(10, match_tick - 10)
+            (sid, match_tick), (floor, BR_CEILINGS[mode]))
+        if minimum_tick is None or not floor <= minimum_tick <= match_tick:
+            minimum_tick = floor
         ranges[squad_tick][(minimum_tick, match_tick)] += count
         ceiling_usage[squad_tick][ceiling_tick] += count
         bucket = rate_bucket(mode, squad_tick, match_tick, minimum_tick, ceiling_tick)
@@ -2045,14 +2017,23 @@ def player_csv_rows(connection: sqlite3.Connection):
            "teammate_research_countries_json", "party_key", "configured_vehicles_json",
            "stats_json", "team", "br_ceiling_tick", "research_country_code",
            "research_country_name", "teammate_research_country_codes_json",
-           "teammate_research_country_names_json")
-    for row in connection.execute(
-        "SELECT sid,uid,player_name,country,squad_br,squad_countries,party_key,"
-        "configured_vehicles,stats_json,team,"
-        "(SELECT br_ceiling_tick FROM replays WHERE replays.sid=samples.sid),"
-        "country_code,country_name,squad_country_codes,squad_country_names FROM samples "
-        f"WHERE {VALID_SAMPLE_SQL} ORDER BY sid,uid"):
-        yield tuple(row)
+           "teammate_research_country_names_json", "up_tier")
+    cursor = connection.execute(
+        "SELECT s.sid,s.uid,s.player_name,s.country,s.squad_br,s.squad_countries,s.party_key,"
+        "s.configured_vehicles,s.stats_json,s.team,r.br_ceiling_tick,"
+        "s.country_code,s.country_name,s.squad_country_codes,s.squad_country_names,"
+        "s.mode,s.match_br,r.match_br AS replay_match_br "
+        "FROM samples s LEFT JOIN replays r ON r.sid=s.sid "
+        f"WHERE {VALID_SAMPLE_SQL} ORDER BY s.sid,s.uid")
+    cursor.row_factory = sqlite3.Row
+    for _, players in groupby(cursor, key=lambda row: row["sid"]):
+        session = list(players)
+        replay = session[0]
+        tiers = session_up_tiers(
+            ((row["mode"], row["squad_br"], row["match_br"]) for row in session),
+            replay["replay_match_br"], replay["br_ceiling_tick"])
+        for row, tier in zip(session, tiers):
+            yield (*row[:-3], tier)
 
 
 def battle_csv_rows(connection: sqlite3.Connection):

@@ -35,7 +35,8 @@ def main() -> None:
             for name, field_type in (("country_code", "CHAR(2)"),
                                      ("country_name", "VARCHAR(64)"),
                                      ("squad_country_codes", "LONGTEXT"),
-                                     ("squad_country_names", "LONGTEXT")):
+                                     ("squad_country_names", "LONGTEXT"),
+                                     ("up_tier", "TINYINT UNSIGNED")):
                 if name not in columns:
                     cursor.execute(f"ALTER TABLE `samples` ADD COLUMN `{name}` {field_type}")
             cursor.execute("SHOW COLUMNS FROM `matches`")
