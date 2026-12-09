@@ -848,10 +848,16 @@ with server.db() as connection:
 overview = server.analytics("ground", 12.3)
 assert overview["selected"]["sample_count"] == 4
 assert overview["selected"]["match_average_player_br"] == 12.3  # Two matches; the extra squad adds no weight.
-assert next(row for row in overview["overview"] if row["weight"] == 13.0)["match_average_player_br"] == 12.1
-assert server.analytics("ground", 12.3, country="德国", teammate_count="0")["selected"]["match_average_player_br"] == 12.5
+assert overview["selected"]["match_average_br_difference"] == 0
+higher_squad = next(row for row in overview["overview"] if row["weight"] == 13.0)
+assert higher_squad["match_average_player_br"] == 12.1
+assert higher_squad["match_average_br_difference"] == -0.9
+filtered = server.analytics("ground", 12.3, country="德国", teammate_count="0")["selected"]
+assert filtered["match_average_player_br"] == 12.5
+assert filtered["match_average_br_difference"] == 0.2
 assert server.analytics("ground", 12.3, time_start=22*60, time_end=2*60)["selected"]["match_average_player_br"] == 12.1
-assert server.analytics("ground", 12.7)["selected"]["match_average_player_br"] is None
+empty = server.analytics("ground", 12.7)["selected"]
+assert empty["match_average_player_br"] is None and empty["match_average_br_difference"] is None
 """
             environment = os.environ.copy()
             environment.pop("PYTHONPATH", None)

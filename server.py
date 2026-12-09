@@ -1792,6 +1792,8 @@ def analytics(mode: str = Query("air", pattern="^(air|ground)$"),
         time_start, time_end, tz_offset)
     overview = []
     for group_tick in possible_ticks(mode):
+        squad_br = group_tick / 10
+        match_average = average_by_weight.get(group_tick)
         counts = grouped[group_tick]
         summary = weighted_summary(counts)
         n = summary["sample_count"]
@@ -1803,8 +1805,10 @@ def analytics(mode: str = Query("air", pattern="^(air|ground)$"),
                  "small_leader_rate": small_leader_count / n if n else None,
                  "small_underdog_rate": bucket_counts["small_underdog"] / n if n else None,
                  "big_underdog_rate": bucket_counts["big_underdog"] / n if n else None}
-        overview.append({"weight": group_tick / 10, **summary, **rates,
-                         "match_average_player_br": average_by_weight.get(group_tick),
+        overview.append({"weight": squad_br, **summary, **rates,
+                         "match_average_player_br": match_average,
+                         "match_average_br_difference": round(match_average - squad_br, 3)
+                         if match_average is not None else None,
                          "ceiling_ticks": sorted(ceiling_usage[group_tick])})
     chosen = next(row for row in overview if round(row["weight"] * 10) == tick)
     distribution = [{"min_br": low / 10 if low is not None else None,
