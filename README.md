@@ -4,7 +4,7 @@
 
 默认只使用本机 SQLite；不创建 `mysql_sync.local.json`，或文件中的 `host` 留空时，上传完全关闭，原有采集和统计照常运行。笔记本无需安装 MySQL Server 或 MySQL Shell。`host` 应填写**运行 MySQL 的 PC 的 Radmin VPN IP**，不是笔记本自己的 IP。
 
-首次使用时，在 PC 上运行本目录的 `setup_mysql_server.bat`。它会提示输入 PC 的 MySQL root 密码、笔记本的 Radmin VPN IP，并让你设置 `wt_collector` 的密码；脚本自动创建 `wtstat_all` 数据库、`replays`、`matches`、`samples` 三张表及仅允许该笔记本地址登录的采集账号，无需手动输入 SQL。PC 的 Windows 防火墙仍需只允许笔记本 Radmin VPN IP 访问 TCP 3306。
+首次使用时，在 PC 上运行本目录的 `setup_mysql_server.bat`。它会提示输入 PC 的 MySQL root 密码、笔记本的 Radmin VPN IP，并让你设置 `wt_collector` 的密码；脚本自动创建 `wtstat_all` 数据库、`replays`、`matches`、`samples`、`sample_sqd` 四张表及仅允许该笔记本地址登录的采集账号，无需手动输入 SQL。PC 的 Windows 防火墙仍需只允许笔记本 Radmin VPN IP 访问 TCP 3306。
 
 在**笔记本**上把 `mysql_sync.local.example.json` 复制为 `mysql_sync.local.json`，在 `host` 填 PC 的 Radmin VPN IP，在 `password` 填刚设置的采集账号密码。其余字段通常保持默认。重启 `start.bat` 后，仅在配置启用时自动安装可选的 MySQL Python 驱动。网页顶部会显示 MySQL 上传连接状态和待上传数量；连接失败不会停止本地采集，恢复后会重试。首次启用会补传本机已有数据，之后每次新增、修改或删除对局及玩家样本都进入本机待上传队列；同一 Session 的上传可安全重试。MySQL 中保存对局元数据和玩家样本，不上传 `.wrpl` Replay 文件、Cookie 或登录密码。
 
@@ -15,6 +15,14 @@ MySQL 是本机数据库的镜像：在网页中删除旧样本或清除所有�
 这次升级会补齐 `matches` 的全场与双方平均权重列，以及 `samples` 的 `up_tier`。重启采集端后，检测到 `up_tier` 时会把已有权重的战局自动排队补传一次。需要重新补传对局均值时，可在采集端运行 `resync_mysql.bat`。
 
 该 MySQL 库目前是**单台笔记本的镜像**。PC 上的 WTStat all 网页仍读取其自己的 SQLite；如需让 PC 网页直接查询 MySQL，须另行接入读取功能。配置文件包含数据库密码，已被 `.gitignore` 排除，不要提交或分享。更换 PC 或数据库账号后，程序会重新排队补传全部本地数据。若 PC 的 MySQL 数据库被清空而连接配置未变，先关闭采集窗口，再在笔记本运行 `resync_mysql.bat` 重新排队全部本地数据，随后重启采集程序。
+
+### 小队汇总表
+
+`sample_sqd` 按 `sid` 和 `party_key` 合并同局小队成员。单排各计一行。缺少可靠 `party_key` 的历史成员各自保留一行，`party_key` 留空。`uid`、`player_name`、`country`、`vehicles`、`stat` 和 `extra` 都是按同一 UID 顺序排列的 JSON 数组，保留重复值和空值。`vehicles` 每个元素是该成员的载具列表，`stat` 是该成员的战绩对象，`extra` 收纳国家代码、队友国家和队伍编号等剩余字段。`first_uid` 是数组第一位的 UID，与 `sid` 一起构成主键。`up_tier` 沿用玩家样本的分档规则，全队无有效分档或组内有效分档冲突时留空。
+
+`grouped` 是布尔列。若同一小队保存了多名成员、记录带有非自动小队标识，或队友列表确认有组队，则为 `1`。单排和缺少组队证据的旧记录为 `0`。
+
+升级时在 MySQL PC 上运行 `update_mysql_schema.bat`，然后重启新版采集端。采集端首次检测到 `sample_sqd` 时，会将本地仍保存的历史玩家对局排队补传，包括权重未知的样本。此后的新增、修改和删除会在同一事务中同步到 `samples` 和 `sample_sqd`。
 
 ### 国家代码与英文名升级
 

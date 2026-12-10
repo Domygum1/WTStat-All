@@ -26,19 +26,23 @@ class FakeCursor:
         columns = self.remote.sample_columns if self.sql.endswith("`samples`") else self.remote.match_columns
         return [(name,) for name in columns]
 
+    def fetchone(self):
+        return (1,) if self.remote.has_sample_sqd else None
+
     def close(self):
         pass
 
 
 class FakeRemote:
     def __init__(self, fail=False, match_columns=mysql_sync.MATCH_COLUMNS,
-                 sample_columns=mysql_sync.MYSQL_SAMPLE_COLUMNS):
+                 sample_columns=mysql_sync.MYSQL_SAMPLE_COLUMNS, has_sample_sqd=False):
         self.statements = []
         self.commits = 0
         self.rollbacks = 0
         self.fail = fail
         self.match_columns = match_columns
         self.sample_columns = sample_columns
+        self.has_sample_sqd = has_sample_sqd
 
     def cursor(self):
         return FakeCursor(self)
@@ -190,6 +194,76 @@ class MySQLSyncTest(unittest.TestCase):
             db.commit()
         self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote), 1)
         self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 0)
+
+    def test_sample_sqd_groups_members_and_keeps_member_fields_aligned(self):
+        with closing(sqlite3.connect(self.main)) as db:
+            db.execute("UPDATE replays SET match_br=15.0,br_ceiling_tick=150 WHERE sid='abc'")
+            db.execute("DELETE FROM samples")
+            db.executemany(
+                "INSERT INTO samples(sid,uid,player_name,country,country_code,"
+                "squad_br,mode,party_key,configured_vehicles,stats_json,team) "
+                "VALUES('abc',?,?,?,?,?,'air',?,?,?,?)",
+                [("123", "甲", "美国", "US", 14.3, "squad:1:8", '[{"name":"plane-a"}]', '{"kills":2}', 1),
+                 ("012", "乙", "美国", "US", 14.3, "squad:1:8", '[{"name":"plane-b"}]', None, 1),
+                 ("300", "丙", None, None, 14.0, "squad:2:8", None, None, 2),
+                 ("400", "丁", None, None, 14.7, "solo:400", None, None, 2),
+                 ("500", None, None, None, None, None, None, '{"legacy":NaN}', None),
+                 ("501", None, None, None, None, None, None, None, None)],
+            )
+            db.execute("UPDATE samples SET squad_countries='[null]' WHERE uid='501'")
+            db.commit()
+        mysql_sync.install_outbox(self.main, self.battle, self.config)
+        remote = FakeRemote(has_sample_sqd=True)
+        self.assertTrue(mysql_sync.remote_has_sample_sqd(remote))
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote, include_squads=True), 1)
+        (rows,) = [rows for sql, rows in remote.statements if sql.startswith("INSERT INTO `sample_sqd`")]
+        squads = {row[1]: dict(zip(mysql_sync.SAMPLE_SQD_COLUMNS, row)) for row in rows}
+        self.assertEqual(set(squads), {"012", "300", "400", "500", "501"})
+        squad = squads["012"]
+        self.assertEqual(squad["party_key"], "squad:1:8")
+        self.assertEqual((squad["squad_br"], squad["match_br"], squad["mode"], squad["up_tier"]),
+                         (14.3, 15.0, "air", 2))
+        self.assertEqual(json.loads(squad["uid"]), ["012", "123"])
+        self.assertEqual(json.loads(squad["player_name"]), ["乙", "甲"])
+        self.assertEqual(json.loads(squad["country"]), ["美国", "美国"])
+        self.assertEqual(json.loads(squad["vehicles"]), [[{"name": "plane-b"}], [{"name": "plane-a"}]])
+        self.assertEqual(json.loads(squad["stat"]), [None, {"kills": 2}])
+        self.assertEqual([member["country_code"] for member in json.loads(squad["extra"])], ["US", "US"])
+        self.assertEqual(squads["300"]["party_key"], "squad:2:8")
+        self.assertEqual(squads["400"]["up_tier"], 1)
+        self.assertEqual({uid: row["grouped"] for uid, row in squads.items()},
+                         {"012": 1, "300": 1, "400": 0, "500": 0, "501": 1})
+        self.assertIsNone(squads["500"]["party_key"])
+        self.assertIsNone(squads["500"]["up_tier"])
+        self.assertEqual(json.loads(squads["500"]["stat"]), ['{"legacy":NaN}'])
+        self.assertEqual(remote.commits, 1)
+
+    def test_sample_sqd_backfill_requeues_unrated_sessions_and_syncs_deletions(self):
+        mysql_sync.install_outbox(self.main, self.battle, self.config)
+        legacy = FakeRemote()
+        self.assertFalse(mysql_sync.remote_has_sample_sqd(legacy))
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, legacy), 1)
+        self.assertFalse(any("`sample_sqd`" in sql for sql, _ in legacy.statements))
+        self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 0)
+
+        mysql_sync.queue_sample_sqd_backfill(self.main, self.battle)
+        self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 1)
+        remote = FakeRemote(has_sample_sqd=True, sample_columns=mysql_sync.SAMPLE_COLUMNS)
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote, include_squads=True,
+                                               sample_columns=mysql_sync.remote_sample_columns(remote)), 1)
+        (rows,) = [rows for sql, rows in remote.statements if sql.startswith("INSERT INTO `sample_sqd`")]
+        self.assertEqual(json.loads(rows[0][2]), ["123"])
+        self.assertIsNone(rows[0][-1])
+        mysql_sync.queue_sample_sqd_backfill(self.main, self.battle)
+        self.assertEqual(mysql_sync._pending_count(self.main, self.battle), 0)
+
+        with closing(sqlite3.connect(self.main)) as db:
+            db.execute("DELETE FROM samples WHERE sid='abc'")
+            db.commit()
+        remote.statements.clear()
+        self.assertEqual(mysql_sync.sync_batch(self.main, self.battle, remote, include_squads=True), 1)
+        self.assertIn(("DELETE FROM `sample_sqd` WHERE sid IN (%s)", ("abc",)), remote.statements)
+        self.assertFalse(any(sql.startswith("INSERT INTO `sample_sqd`") for sql, _ in remote.statements))
 
     def test_match_averages_follow_remote_schema(self):
         mysql_sync.install_outbox(self.main, self.battle, self.config)

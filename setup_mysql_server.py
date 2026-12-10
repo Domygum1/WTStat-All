@@ -71,7 +71,7 @@ def main() -> None:
     if args.schema_only:
         print("已将 wtstat_all 表结构更新至当前版本。")
         return
-    print("已建好 wtstat_all 数据库、三张表和采集账号。")
+    print("已建好 wtstat_all 数据库、同步表和采集账号。")
     print("在笔记本的 mysql_sync.local.json 填 PC 的 Radmin IP、用户 wt_collector 和刚设置的密码。")
 
 

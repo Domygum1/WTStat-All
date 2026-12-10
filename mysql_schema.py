@@ -33,4 +33,13 @@ SCHEMA = (
       PRIMARY KEY (`sid`,`uid`), INDEX `samples_uid` (`uid`),
       INDEX `samples_filter` (`mode`,`squad_br`,`country`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+    """CREATE TABLE IF NOT EXISTS `sample_sqd` (
+      `sid` VARCHAR(16) NOT NULL, `first_uid` VARCHAR(64) NOT NULL,
+      `uid` JSON NOT NULL, `player_name` JSON NOT NULL, `country` JSON NOT NULL,
+      `squad_br` DOUBLE, `match_br` DOUBLE, `mode` VARCHAR(16) NOT NULL,
+      `party_key` TEXT, `vehicles` JSON NOT NULL, `stat` JSON NOT NULL,
+      `extra` JSON NOT NULL, `grouped` BOOLEAN NOT NULL, `up_tier` TINYINT UNSIGNED,
+      PRIMARY KEY (`sid`,`first_uid`),
+      INDEX `sample_sqd_filter` (`mode`,`squad_br`,`up_tier`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
 )

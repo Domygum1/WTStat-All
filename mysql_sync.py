@@ -30,6 +30,12 @@ SAMPLE_COLUMNS = ("sid", "uid", "player_name", "country", "country_code",
                   "squad_country_codes", "squad_country_names", "party_key",
                   "configured_vehicles", "stats_json", "team")
 MYSQL_SAMPLE_COLUMNS = (*SAMPLE_COLUMNS, "up_tier")
+SAMPLE_SQD_COLUMNS = ("sid", "first_uid", "uid", "player_name", "country", "squad_br", "match_br",
+                      "mode", "party_key", "vehicles", "stat", "extra", "grouped", "up_tier")
+SQUAD_EXTRA_COLUMNS = tuple(name for name in SAMPLE_COLUMNS if name not in SAMPLE_SQD_COLUMNS
+                            and name not in ("configured_vehicles", "stats_json"))
+SAMPLE_JSON_COLUMNS = ("squad_countries", "squad_country_codes", "squad_country_names",
+                       "configured_vehicles", "stats_json")
 
 CONFIG_NAME = "mysql_sync.local.json"
 _state_lock = threading.Lock()
@@ -171,6 +177,50 @@ def _sample_rows(connection: sqlite3.Connection, sid: str, replay: sqlite3.Row |
     return [(*row, tier) for row, tier in zip(rows, tiers)]
 
 
+def _decode_sample_json(raw: str | None):
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        # Keep malformed or nonstandard legacy JSON as text.
+        return raw
+    return value
+
+
+def _squad_rows(samples: list[tuple], replay: sqlite3.Row | None) -> list[tuple]:
+    """Pack the rated rows of one session, keeping member fields aligned by uid."""
+    squads = {}
+    for sample in samples:
+        player = dict(zip(MYSQL_SAMPLE_COLUMNS, sample))
+        uid = player["uid"]
+        key = player["party_key"]
+        for name in SAMPLE_JSON_COLUMNS:
+            player[name] = _decode_sample_json(player[name])
+        squads.setdefault((key, None) if key else (None, uid), []).append(player)
+
+    rows = []
+    for (key, _), members in squads.items():
+        members.sort(key=lambda member: member["uid"])
+        first = members[0]
+        squad_br = max((m["squad_br"] for m in members if m["squad_br"] is not None), default=None)
+        match_br = replay["match_br"] if replay else None
+        if match_br is None:
+            match_br = max((m["match_br"] for m in members if m["match_br"] is not None), default=None)
+        tiers = {m["up_tier"] for m in members if m["up_tier"] is not None}
+        member_arrays = [json.dumps([m[name] for m in members], ensure_ascii=False)
+                         for name in ("uid", "player_name", "country", "configured_vehicles", "stats_json")]
+        extra = [{name: m[name] for name in SQUAD_EXTRA_COLUMNS} for m in members]
+        grouped = (len(members) > 1 or (key or "").startswith("squad:") or
+                   any(isinstance(m["squad_countries"], list) and m["squad_countries"] for m in members))
+        uid, names, countries, vehicles, stats = member_arrays
+        rows.append((first["sid"], first["uid"], uid, names, countries, squad_br, match_br,
+                     first["mode"], key, vehicles, stats, json.dumps(extra, ensure_ascii=False), int(grouped),
+                     next(iter(tiers)) if len(tiers) == 1 else None))
+    return rows
+
+
 def _replace_remote_batch(cursor, table: str, columns: tuple[str, ...],
                           sids: list[str], rows: list[tuple]) -> None:
     sid_placeholders = ",".join(["%s"] * len(sids))
@@ -183,7 +233,8 @@ def _replace_remote_batch(cursor, table: str, columns: tuple[str, ...],
 
 def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40, *,
                match_columns: tuple[str, ...] = MATCH_COLUMNS,
-               sample_columns: tuple[str, ...] = MYSQL_SAMPLE_COLUMNS) -> int:
+               sample_columns: tuple[str, ...] = MYSQL_SAMPLE_COLUMNS,
+               include_squads: bool = False) -> int:
     """Send many sessions per transaction, then acknowledge unchanged generations."""
     with _local_connection(main_db, battle_db) as local:
         local.execute("BEGIN")
@@ -194,6 +245,8 @@ def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40, *,
         replays = []
         matches = []
         samples = []
+        squads = []
+        rate_samples = "up_tier" in sample_columns
         for sid in sids:
             replay = _row(local, "replays", REPLAY_COLUMNS, sid)
             match = _row(local, "battle.matches", match_columns, sid)
@@ -201,10 +254,18 @@ def sync_batch(main_db: Path, battle_db: Path, remote, limit: int = 40, *,
                 replays.append(tuple(replay))
             if match:
                 matches.append(tuple(match))
-            samples.extend(_sample_rows(local, sid, replay, "up_tier" in sample_columns))
+            sample_rows = _sample_rows(local, sid, replay, rate_samples or include_squads)
+            if include_squads:
+                squads.extend(_squad_rows(sample_rows, replay))
+            if include_squads and not rate_samples:
+                samples.extend(row[:-1] for row in sample_rows)
+            else:
+                samples.extend(sample_rows)
     cursor = remote.cursor()
     try:
         _replace_remote_batch(cursor, "samples", sample_columns, sids, samples)
+        if include_squads:
+            _replace_remote_batch(cursor, "sample_sqd", SAMPLE_SQD_COLUMNS, sids, squads)
         _replace_remote_batch(cursor, "matches", match_columns, sids, matches)
         _replace_remote_batch(cursor, "replays", REPLAY_COLUMNS, sids, replays)
         remote.commit()
@@ -247,19 +308,38 @@ def remote_sample_columns(remote) -> tuple[str, ...]:
     return MYSQL_SAMPLE_COLUMNS if "up_tier" in _remote_columns(remote, "samples") else SAMPLE_COLUMNS
 
 
-def queue_up_tier_backfill(main_db: Path, battle_db: Path) -> None:
-    """Requeue rated sessions once per target after its new column is available."""
+def remote_has_sample_sqd(remote) -> bool:
+    cursor = remote.cursor()
+    try:
+        cursor.execute("SELECT 1 FROM information_schema.TABLES "
+                       "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='sample_sqd'")
+        return cursor.fetchone() is not None
+    finally:
+        cursor.close()
+
+
+def _queue_backfill(main_db: Path, battle_db: Path, setting: str, sessions_sql: str) -> None:
+    """Enqueue existing sessions once per target and outlive interrupted uploads."""
     with _local_connection(main_db, battle_db) as local:
         target = local.execute("SELECT value FROM settings WHERE key='mysql_sync_target_v1'").fetchone()
-        previous = local.execute("SELECT value FROM settings WHERE key='mysql_sync_up_tier_v1'").fetchone()
+        previous = local.execute("SELECT value FROM settings WHERE key=?", (setting,)).fetchone()
         if target is None or (previous is not None and previous["value"] == target["value"]):
             return
-        local.execute("INSERT OR IGNORE INTO mysql_sync_outbox(sid) "
-                      "SELECT s.sid FROM samples s WHERE s.squad_br IS NOT NULL AND "
-                      "(s.match_br IS NOT NULL OR EXISTS (SELECT 1 FROM replays r "
-                      "WHERE r.sid=s.sid AND r.match_br IS NOT NULL)) GROUP BY s.sid")
-        local.execute("INSERT INTO settings(key,value) VALUES('mysql_sync_up_tier_v1',?) "
-                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (target["value"],))
+        local.execute("INSERT OR IGNORE INTO mysql_sync_outbox(sid) " + sessions_sql)
+        local.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (setting, target["value"]))
+
+
+def queue_up_tier_backfill(main_db: Path, battle_db: Path) -> None:
+    _queue_backfill(main_db, battle_db, "mysql_sync_up_tier_v1",
+                    "SELECT s.sid FROM samples s WHERE s.squad_br IS NOT NULL AND "
+                    "(s.match_br IS NOT NULL OR EXISTS (SELECT 1 FROM replays r "
+                    "WHERE r.sid=s.sid AND r.match_br IS NOT NULL)) GROUP BY s.sid")
+
+
+def queue_sample_sqd_backfill(main_db: Path, battle_db: Path) -> None:
+    _queue_backfill(main_db, battle_db, "mysql_sync_sample_sqd_v1",
+                    "SELECT DISTINCT sid FROM samples")
 
 
 def _run(main_db: Path, battle_db: Path, config: dict) -> None:
@@ -275,12 +355,15 @@ def _run(main_db: Path, battle_db: Path, config: dict) -> None:
                                              autocommit=False)
             match_columns = remote_match_columns(remote)
             sample_columns = remote_sample_columns(remote)
+            include_squads = remote_has_sample_sqd(remote)
             if "up_tier" in sample_columns:
                 queue_up_tier_backfill(main_db, battle_db)
+            if include_squads:
+                queue_sample_sqd_backfill(main_db, battle_db)
             _set_state(connected=True, last_error=None)
             while not _stop.is_set():
                 count = sync_batch(main_db, battle_db, remote, match_columns=match_columns,
-                                   sample_columns=sample_columns)
+                                   sample_columns=sample_columns, include_squads=include_squads)
                 _set_state(uploaded=status()["uploaded"] + count,
                            pending=_pending_count(main_db, battle_db))
                 if not count:
