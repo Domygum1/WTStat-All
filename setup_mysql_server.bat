@@ -9,13 +9,13 @@ if not exist "%PYTHON_EXE%" (
 )
 "%PYTHON_EXE%" -m pip install -r requirements-mysql.txt
 if errorlevel 1 goto :fail
-"%PYTHON_EXE%" setup_mysql_server.py
+"%PYTHON_EXE%" setup_mysql_server.py %*
 if errorlevel 1 goto :fail
 echo.
-echo Setup completed.
+echo MySQL command completed.
 pause
 exit /b 0
 :fail
-echo MySQL setup failed; no sampler data was deleted.
+echo MySQL command failed.
 pause
 exit /b 1
